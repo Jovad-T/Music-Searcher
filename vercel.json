@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 60
+    }
+  },
+  "rewrites": [
+    { "source": "/api/:path*", "destination": "/api/index.py?__route=/api/:path*" },
+    { "source": "/health", "destination": "/api/index.py?__route=/health" }
+  ]
+}

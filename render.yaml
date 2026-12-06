@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: music-searcher-mobile
+    runtime: docker
+    dockerfilePath: ./mobile_app/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHONUTF8
+        value: "1"

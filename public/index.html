@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0C0E" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Music Searcher" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="icon" type="image/png" href="/icon-192.png" />
+  <title>Music Searcher DJ Mobile</title>
+  <style>
+    :root {
+      --bg: #0B0C0E;
+      --bg2: #12151B;
+      --card: #161A22;
+      --card2: #1D222D;
+      --border: #252B38;
+      --text: #F8FAFC;
+      --sub: #CBD5E1;
+      --muted: #8E96A4;
+      --accent: #01FF95;
+      --cyan: #00D4FF;
+      --warn: #FFB82E;
+      --danger: #FF4D6D;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bot: env(safe-area-inset-bottom, 0px);
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", "Inter", sans-serif;
+      overscroll-behavior-y: none;
+    }
+    .app-header {
+      position: sticky; top: 0; z-index: 40;
+      padding: calc(10px + var(--safe-top)) 14px 10px;
+      background: rgba(11, 12, 14, 0.92);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .brand-left { display: flex; align-items: center; gap: 10px; }
+    .brand-logo { width: 34px; height: 34px; border-radius: 9px; box-shadow: 0 2px 12px rgba(1,255,149,0.28); }
+    .brand-title { font-size: 15px; font-weight: 900; letter-spacing: 0.06em; }
+    .brand-sub { font-size: 10px; font-weight: 700; color: var(--accent); letter-spacing: 0.1em; }
+    .ver-pill {
+      font-size: 10px; font-weight: 800; color: var(--accent);
+      background: rgba(1,255,149,0.12); border: 1px solid rgba(1,255,149,0.35);
+      padding: 3px 8px; border-radius: 999px;
+    }
+    .main-wrap {
+      max-width: 760px; margin: 0 auto;
+      padding: 14px 14px calc(86px + var(--safe-bot));
+    }
+    .view { display: none; }
+    .view.active { display: block; animation: fadeIn 0.16s ease; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 14px; margin-bottom: 12px;
+    }
+    .sec-head {
+      font-size: 11px; font-weight: 800; letter-spacing: 0.11em;
+      text-transform: uppercase; color: var(--muted);
+      margin: 2px 0 10px; display: flex; align-items: center; justify-content: space-between;
+    }
+    .sec-head span { color: var(--accent); }
+    label.fld { display: block; font-size: 12px; font-weight: 700; color: var(--sub); margin: 10px 0 5px; }
+    input[type="text"], input[type="password"], select, textarea {
+      width: 100%; background: var(--bg2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 11px 12px; font-size: 14px; outline: none; font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    textarea { min-height: 78px; resize: vertical; }
+
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row > * { flex: 1; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      border: 1px solid var(--border); background: var(--card2); color: var(--text);
+      border-radius: 10px; padding: 11px 13px; font-size: 13.5px; font-weight: 700;
+      cursor: pointer; text-decoration: none; width: 100%;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary {
+      background: linear-gradient(135deg, #01FF95 0%, #00D4FF 100%);
+      color: #06120B; border: none; font-weight: 900;
+    }
+    .btn-sm { padding: 8px 10px; font-size: 12.5px; border-radius: 8px; }
+    .btn-danger { background: rgba(255,77,109,0.14); border-color: rgba(255,77,109,0.45); color: #FF8AA0; }
+    .btn:disabled { opacity: 0.5; pointer-events: none; }
+
+    .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .seg button {
+      background: var(--bg2); color: var(--sub); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px; font-weight: 800; font-size: 13px; cursor: pointer;
+    }
+    .seg button.active {
+      background: rgba(1,255,149,0.14); border-color: var(--accent); color: var(--accent);
+    }
+
+    .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip-scroll { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; scrollbar-width: none; }
+    .chip-scroll::-webkit-scrollbar { display: none; }
+    .chip {
+      flex: 0 0 auto; font-size: 12px; font-weight: 700;
+      padding: 7px 11px; border-radius: 999px;
+      background: var(--bg2); color: var(--sub); border: 1px solid var(--border);
+      cursor: pointer; white-space: nowrap;
+    }
+    .chip.active {
+      background: rgba(1,255,149,0.16); color: var(--accent); border-color: var(--accent);
+    }
+    .genre-box {
+      max-height: 156px; overflow-y: auto; padding: 8px;
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 10px;
+      margin-top: 6px;
+    }
+
+    .status-line { font-size: 11.5px; color: var(--accent); margin-top: 5px; font-weight: 600; }
+    .muted-line { font-size: 12px; color: var(--muted); line-height: 1.45; }
+
+    .track-card {
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 12px;
+      padding: 11px; margin-bottom: 9px;
+    }
+    .track-top { display: flex; gap: 10px; align-items: center; }
+    .track-cover {
+      width: 52px; height: 52px; border-radius: 8px; object-fit: cover;
+      background: var(--card2); flex-shrink: 0;
+    }
+    .track-title { font-size: 14px; font-weight: 800; color: var(--text); line-height: 1.3; }
+    .track-num { color: var(--accent); margin-right: 4px; }
+    .track-reason { font-size: 12.5px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+    .track-actions { display: flex; gap: 6px; margin-top: 9px; }
+    .mini-audio { width: 100%; height: 36px; margin-top: 8px; border-radius: 8px; }
+
+    .yt-frame-wrap {
+      position: relative; width: 100%; padding-bottom: 56.25%;
+      border-radius: 12px; overflow: hidden; background: #000;
+      border: 1px solid var(--border); margin-bottom: 10px;
+    }
+    .yt-frame-wrap iframe {
+      position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;
+    }
+    .vid-card {
+      display: flex; gap: 10px; background: var(--bg2); border: 1px solid var(--border);
+      border-radius: 12px; padding: 9px; margin-bottom: 9px; align-items: flex-start;
+    }
+    .vid-thumb {
+      width: 116px; height: 66px; border-radius: 8px; object-fit: cover;
+      flex-shrink: 0; background: #000;
+    }
+    .vid-info { flex: 1; min-width: 0; }
+    .vid-title {
+      font-size: 13px; font-weight: 700; color: var(--text); line-height: 1.35;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .vid-meta { font-size: 11.5px; color: var(--muted); margin: 3px 0 6px; }
+
+    .guide-box {
+      background: var(--bg2); border-left: 3px solid var(--accent);
+      border-radius: 10px; padding: 12px; font-size: 13.5px; line-height: 1.6;
+      white-space: pre-wrap; color: var(--sub);
+    }
+
+    .prog-track {
+      width: 100%; height: 8px; background: var(--bg2); border-radius: 999px;
+      overflow: hidden; border: 1px solid var(--border); margin: 6px 0 12px;
+    }
+    .prog-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--cyan)); transition: width 0.25s; }
+    .chk-row {
+      display: flex; align-items: flex-start; gap: 10px; padding: 9px 10px;
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 10px;
+      margin-bottom: 7px; font-size: 13px; color: var(--sub); cursor: pointer;
+    }
+    .chk-row input { width: 18px; height: 18px; accent-color: var(--accent); margin-top: 1px; flex-shrink: 0; }
+    .chk-row.done { opacity: 0.65; text-decoration: line-through; }
+
+    .bottom-nav {
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 50;
+      background: rgba(15, 17, 22, 0.96); backdrop-filter: blur(16px);
+      border-top: 1px solid var(--border);
+      display: grid; grid-template-columns: repeat(4, 1fr);
+      padding: 7px 6px calc(7px + var(--safe-bot));
+    }
+    .nav-btn {
+      background: none; border: none; color: var(--muted);
+      display: flex; flex-direction: column; align-items: center; gap: 3px;
+      font-size: 10.5px; font-weight: 700; cursor: pointer; padding: 4px 0;
+    }
+    .nav-btn .ico { font-size: 19px; line-height: 1; }
+    .nav-btn.active { color: var(--accent); }
+
+    .toast {
+      position: fixed; left: 50%; bottom: calc(82px + var(--safe-bot));
+      transform: translateX(-50%); background: #01FF95; color: #06120B;
+      font-size: 13px; font-weight: 800; padding: 10px 16px; border-radius: 999px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45); z-index: 90; display: none;
+      max-width: 90vw; text-align: center;
+    }
+    .spinner {
+      display: inline-block; width: 15px; height: 15px; border: 2px solid rgba(6,18,11,0.3);
+      border-top-color: #06120B; border-radius: 50%; animation: spin 0.7s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-left">
+      <img src="/icon-192.png" class="brand-logo" alt="Music Searcher" />
+      <div>
+        <div class="brand-title">MUSIC SEARCHER</div>
+        <div class="brand-sub">DJ PLAYLIST · ACADEMY MOBILE</div>
+      </div>
+    </div>
+    <div class="ver-pill" id="verPill">MOBILE v2.7</div>
+  </header>
+
+  <main class="main-wrap">
+    <!-- TAB 1: AI PLAYLIST STUDIO -->
+    <section id="view-playlist" class="view active">
+      <div class="card">
+        <div class="sec-head"><span>AI ENGINE</span> <span>실시간 모델 자동 연동</span></div>
+        <div class="seg" style="margin-bottom:10px;">
+          <button id="engGroq" class="active" onclick="setEngine('Groq')">⚡ Groq (초고속)</button>
+          <button id="engGemini" onclick="setEngine('Gemini')">🧠 Gemini (정밀)</button>
+        </div>
+        <div class="row">
+          <select id="modelSelect" style="flex:4;"></select>
+          <button class="btn btn-sm" style="flex:1;" onclick="loadModels(true)">🔄 갱신</button>
+        </div>
+        <div id="modelStatus" class="status-line">모델 확인 중...</div>
+      </div>
+
+      <div class="card">
+        <div class="sec-head"><span>GENRES</span> <span id="genreCountBadge">0개 선택</span></div>
+        <input type="text" id="genreFilter" placeholder="장르 검색 (예: house, banger, electro, tech...)" oninput="renderGenres()" />
+        <div class="genre-box"><div id="genreChips" class="chip-wrap"></div></div>
+
+        <label class="fld">🔥 실시간 DJ 차트 인기곡 반영</label>
+        <div id="chartChips" class="chip-wrap"></div>
+        <div class="row" style="margin-top:10px;">
+          <div style="flex:3;">
+            <div class="muted-line">차트 반영 비율: <b id="ratioVal" style="color:var(--accent);">50%</b></div>
+            <input type="range" id="chartRatio" min="0" max="100" step="10" value="50" oninput="document.getElementById('ratioVal').textContent=this.value+'%'" />
+          </div>
+          <button class="btn btn-sm" style="flex:1.4;" onclick="previewCharts()">👀 차트 보기</button>
+        </div>
+        <div id="chartPreviewBox" style="display:none; margin-top:10px;" class="guide-box"></div>
+
+        <label class="fld">🎚 추천 곡 수</label>
+        <div id="countChips" class="chip-wrap"></div>
+
+        <label class="fld">💬 분위기 · BPM · 필수 희망곡</label>
+        <textarea id="promptInput" placeholder="예: 피크타임 하우스 뱅어 셋 (BPM 124~128), Fisher - Losing It 꼭 포함해줘"></textarea>
+
+        <button id="btnGenerate" class="btn btn-primary" style="margin-top:12px;" onclick="generatePlaylist()">
+          🎵 AI 플레이리스트 생성
+        </button>
+      </div>
+
+      <div id="playlistResultWrap" style="display:none;" class="card">
+        <div class="sec-head"><span>AI PLAYLIST</span> <span id="plModelBadge"></span></div>
+        <h3 id="plTitle" style="margin:0 0 6px; font-size:18px; color:var(--accent);"></h3>
+        <p id="plDesc" class="muted-line" style="margin:0 0 12px; color:var(--sub);"></p>
+        <div class="row" style="margin-bottom:12px;">
+          <button class="btn btn-sm" onclick="copyCurrentPlaylist()">📋 목록 복사</button>
+          <button class="btn btn-sm" onclick="downloadCurrentJson()">📥 PC용 JSON 저장</button>
+        </div>
+        <div id="plTracks"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: DJ ACADEMY -->
+    <section id="view-academy" class="view">
+      <div class="card">
+        <div class="sec-head"><span>DJ TECHNIQUE</span> <span>카테고리 &amp; 세부 기법</span></div>
+        <div id="acadCatChips" class="chip-scroll"></div>
+        <div id="acadCatDesc" class="muted-line" style="margin:6px 0 8px;"></div>
+        <div id="acadPresetChips" class="chip-wrap"></div>
+
+        <div class="row" style="margin-top:10px;">
+          <select id="acadGear">
+            <option>전체 (All)</option>
+            <option>Pioneer CDJ / DJM</option>
+            <option>DDJ-FLX4 / FLX10</option>
+            <option>Rekordbox</option>
+            <option>Serato DJ</option>
+            <option>Turntable / DVS</option>
+          </select>
+          <select id="acadLang">
+            <option value="global">🌐 글로벌+한국어</option>
+            <option value="ko">🇰🇷 한국어 우선</option>
+            <option value="en">🇺🇸 영어 프로 강의</option>
+          </select>
+        </div>
+
+        <div class="row" style="margin-top:8px;">
+          <input type="text" id="acadInput" style="flex:3;" placeholder="테크닉 검색 (예: echo out, 베이비 스크래치)" />
+          <button class="btn btn-primary btn-sm" style="flex:1.1;" onclick="searchAcademy()">🔎 검색</button>
+        </div>
+        <button id="btnAcadGuide" class="btn btn-sm" style="margin-top:8px;" onclick="generateAcadGuide()">
+          🤖 현재 테크닉 AI 핵심 연습 가이드 (한국어)
+        </button>
+      </div>
+
+      <div id="acadPlayerCard" class="card" style="display:none;">
+        <div class="sec-head"><span>NOW WATCHING</span> <span>⚙️ 0.5x/0.75x 배속 연습</span></div>
+        <div class="yt-frame-wrap"><iframe id="acadIframe" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></div>
+        <div id="acadNowTitle" style="font-size:14.5px; font-weight:800; margin-bottom:6px;"></div>
+        <div class="row">
+          <button class="btn btn-sm btn-primary" id="btnSaveActiveVid" onclick="toggleSaveActiveVid()">⭐ 연습 보관함 저장</button>
+          <a id="acadYtLink" target="_blank" rel="noopener" class="btn btn-sm">↗ YouTube 앱</a>
+        </div>
+      </div>
+
+      <div id="acadGuideCard" class="card" style="display:none;">
+        <div class="sec-head"><span>AI DJ COACH</span> <span id="acadGuideModel"></span></div>
+        <div id="acadGuideBody" class="guide-box"></div>
+      </div>
+
+      <div id="acadResultsWrap" class="card" style="display:none;">
+        <div class="sec-head"><span>TUTORIALS</span> <span id="acadResCount"></span></div>
+        <div id="acadResults"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SAVED / VAULT -->
+    <section id="view-vault" class="view">
+      <div class="card">
+        <div class="sec-head"><span>PRO DJ SKILL CHECKLIST</span> <span id="skillStat">0/12</span></div>
+        <div class="prog-track"><div id="skillFill" class="prog-fill" style="width:0%;"></div></div>
+        <div id="skillList"></div>
+      </div>
+
+      <div class="card">
+        <div class="sec-head"><span>SAVED PLAYLISTS</span> <span id="savedPlCnt">0</span></div>
+        <div id="savedPlList"></div>
+      </div>
+
+      <div class="card">
+        <div class="sec-head"><span>SAVED TUTORIALS</span> <span id="savedVidCnt">0</span></div>
+        <div id="savedVidList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS -->
+    <section id="view-settings" class="view">
+      <div class="card">
+        <div class="sec-head"><span>AI API KEYS</span> <span>휴대폰 내부에만 안전 저장</span></div>
+        <label class="fld">⚡ Groq API Key (초고속 엔진)</label>
+        <input type="password" id="setGroqKey" placeholder="gsk_..." />
+        <label class="fld">🧠 Gemini API Key (정밀/한글 엔진)</label>
+        <input type="password" id="setGeminiKey" placeholder="AIza..." />
+        <button class="btn btn-primary" style="margin-top:12px;" onclick="saveSettings()">💾 API Key 저장 &amp; 최신 모델 갱신</button>
+      </div>
+
+      <div class="card">
+        <div class="sec-head"><span>INSTALL AS APP</span> <span>아이폰 · 안드로이드 홈 화면 추가</span></div>
+        <p class="muted-line" style="margin:0 0 8px;">
+          <b>🍎 아이폰 (Safari):</b> 하단 <b>공유(□↑)</b> 버튼 → <b>[홈 화면에 추가]</b> → 오른쪽 위 <b>[추가]</b><br/>
+          <b>🤖 안드로이드 (Chrome):</b> 오른쪽 위 <b>메뉴(⋮)</b> → <b>[앱 설치]</b> 또는 <b>[홈 화면에 추가]</b>
+        </p>
+        <p class="muted-line" style="margin:0;">
+          홈 화면에서 실행하면 주소창 없는 <b>네이티브 DJ 앱</b> 화면으로 열리며, 여기서 만든 플레이리스트 JSON을 PC Music Searcher로 불러와 MP3 일괄 추출할 수 있습니다.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-tab="playlist" onclick="switchTab('playlist')"><span class="ico">🎛️</span><span>플레이리스트</span></button>
+    <button class="nav-btn" data-tab="academy" onclick="switchTab('academy')"><span class="ico">🎓</span><span>아카데미</span></button>
+    <button class="nav-btn" data-tab="vault" onclick="switchTab('vault')"><span class="ico">📚</span><span>보관함</span></button>
+    <button class="nav-btn" data-tab="settings" onclick="switchTab('settings')"><span class="ico">⚙️</span><span>설정</span></button>
+  </nav>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    const STATE = {
+      config: null,
+      engine: "Groq",
+      models: { groq: [], gemini: [] },
+      selectedGenres: new Set(["House"]),
+      selectedCharts: new Set(["Beatport", "DJcity", "Soundeo"]),
+      trackCount: 15,
+      currentPlaylist: null,
+      acadCategory: "",
+      acadTopic: "",
+      activeVideo: null,
+      savedPlaylists: JSON.parse(localStorage.getItem("ms_pl_hist") || "[]"),
+      savedVideos: JSON.parse(localStorage.getItem("ms_acad_vids") || "[]"),
+      skills: JSON.parse(localStorage.getItem("ms_acad_skills") || "{}"),
+    };
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(window._tt);
+      window._tt = setTimeout(() => el.style.display = "none", 2600);
+    }
+
+    function getKeys() {
+      return {
+        groq: (localStorage.getItem("ms_groq_key") || "").trim(),
+        gemini: (localStorage.getItem("ms_gemini_key") || "").trim(),
+      };
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+      document.getElementById("view-" + name).classList.add("active");
+      document.querySelector(`.nav-btn[data-tab="${name}"]`).classList.add("active");
+      if (name === "vault") renderVault();
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
+
+    function setEngine(eng) {
+      STATE.engine = eng;
+      document.getElementById("engGroq").classList.toggle("active", eng === "Groq");
+      document.getElementById("engGemini").classList.toggle("active", eng === "Gemini");
+      renderModelSelect();
+    }
+
+    async function loadModels(force = false) {
+      const keys = getKeys();
+      document.getElementById("modelStatus").textContent = "🔄 최신 사고/모델 목록 동기화 중...";
+      try {
+        const res = await fetch("/api/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ groq_key: keys.groq, gemini_key: keys.gemini, force }),
+        });
+        const data = await res.json();
+        STATE.models = data;
+        renderModelSelect();
+        if (force) toast("최신 모델 목록이 갱신되었습니다!");
+      } catch (e) {
+        document.getElementById("modelStatus").textContent = "⚠️ 모델 목록 조회 실패";
+      }
+    }
+
+    function renderModelSelect() {
+      const info = STATE.engine === "Groq" ? STATE.models.groq : STATE.models.gemini;
+      const sel = document.getElementById("modelSelect");
+      const list = (info && info.models) || [];
+      sel.innerHTML = list.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
+      const st = document.getElementById("modelStatus");
+      if (info && info.live) {
+        st.textContent = `✅ ${STATE.engine} API 실시간 연동 · 최신 모델 ${info.count}개 자동 반영 (${info.synced})`;
+      } else {
+        st.textContent = `ℹ️ [⚙️ 설정] 탭에 ${STATE.engine} API Key를 입력하면 최신 모델이 자동 반영됩니다.`;
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s || "").replace(/[&<>"']/g, m => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[m]));
+    }
+
+    function renderGenres() {
+      const q = (document.getElementById("genreFilter").value || "").toLowerCase().trim();
+      const wrap = document.getElementById("genreChips");
+      const all = (STATE.config && STATE.config.genres) || [];
+      const filtered = q ? all.filter(g => g.toLowerCase().includes(q)) : all;
+      wrap.innerHTML = filtered.map(g => {
+        const act = STATE.selectedGenres.has(g) ? "active" : "";
+        return `<button class="chip ${act}" onclick="toggleGenre('${escapeHtml(g).replace(/'/g,"\\'")}')">${escapeHtml(g)}</button>`;
+      }).join("");
+      document.getElementById("genreCountBadge").textContent = `${STATE.selectedGenres.size}개 선택`;
+    }
+
+    function toggleGenre(g) {
+      if (STATE.selectedGenres.has(g)) STATE.selectedGenres.delete(g);
+      else STATE.selectedGenres.add(g);
+      renderGenres();
+    }
+
+    function renderChartChips() {
+      const srcs = (STATE.config && STATE.config.chart_sources) || [];
+      document.getElementById("chartChips").innerHTML = srcs.map(s => {
+        const act = STATE.selectedCharts.has(s) ? "active" : "";
+        return `<button class="chip ${act}" onclick="toggleChart('${escapeHtml(s)}')">${escapeHtml(s)}</button>`;
+      }).join("");
+    }
+
+    function toggleChart(s) {
+      if (STATE.selectedCharts.has(s)) STATE.selectedCharts.delete(s);
+      else STATE.selectedCharts.add(s);
+      renderChartChips();
+    }
+
+    function renderCountChips() {
+      document.getElementById("countChips").innerHTML = [5, 10, 15, 20, 25, 30].map(n =>
+        `<button class="chip ${STATE.trackCount===n?'active':''}" onclick="STATE.trackCount=${n};renderCountChips();">${n}곡</button>`
+      ).join("");
+    }
+
+    async function previewCharts() {
+      const box = document.getElementById("chartPreviewBox");
+      if (!STATE.selectedCharts.size) return toast("차트 소스를 1개 이상 선택하세요.");
+      box.style.display = "block";
+      box.textContent = "🔥 Beatport · DJcity · Soundeo 실시간 인기곡 수집 중...";
+      try {
+        const res = await fetch("/api/charts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sources: [...STATE.selectedCharts], genres: [...STATE.selectedGenres] }),
+        });
+        const d = await res.json();
+        const summary = Object.entries(d.counts || {}).filter(([,v]) => v > 0).map(([k,v]) => `${k} ${v}곡`).join(" · ");
+        const sample = (d.tracks || []).slice(0, 12).map(t => `• [${t.source}] ${t.track}`).join("\n");
+        box.textContent = `✅ 실시간 수집 (${d.total}곡): ${summary}\n\n${sample}`;
+      } catch (e) {
+        box.textContent = "⚠️ 차트 수집 실패";
+      }
+    }
+
+    async function generatePlaylist() {
+      const keys = getKeys();
+      if (!keys.groq && !keys.gemini) {
+        toast("먼저 [⚙️ 설정]에서 API Key를 입력하세요!");
+        return switchTab("settings");
+      }
+      const btn = document.getElementById("btnGenerate");
+      btn.disabled = true;
+      btn.innerHTML = `<span class="spinner"></span> AI 선곡 및 실시간 차트 반영 중...`;
+      try {
+        const res = await fetch("/api/playlist/generate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            groq_key: keys.groq,
+            gemini_key: keys.gemini,
+            engine: STATE.engine,
+            model: document.getElementById("modelSelect").value,
+            genres: [...STATE.selectedGenres],
+            chart_sources: [...STATE.selectedCharts],
+            chart_ratio: Number(document.getElementById("chartRatio").value),
+            count: STATE.trackCount,
+            prompt: document.getElementById("promptInput").value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "생성 실패");
+        STATE.currentPlaylist = data.playlist;
+        STATE.savedPlaylists.unshift({
+          timestamp: new Date().toLocaleString("ko-KR"),
+          model: data.model,
+          playlist: data.playlist,
+        });
+        if (STATE.savedPlaylists.length > 30) STATE.savedPlaylists.pop();
+        localStorage.setItem("ms_pl_hist", JSON.stringify(STATE.savedPlaylists));
+        renderPlaylistResult(data.playlist, data.model);
+        toast("플레이리스트 생성 완료!");
+      } catch (e) {
+        toast("오류: " + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = "🎵 AI 플레이리스트 생성";
+      }
+    }
+
+    function renderPlaylistResult(pl, modelLabel) {
+      document.getElementById("playlistResultWrap").style.display = "block";
+      document.getElementById("plTitle").textContent = "🎧 " + (pl.playlistTitle || "AI 플레이리스트");
+      document.getElementById("plDesc").textContent = pl.description || "";
+      document.getElementById("plModelBadge").textContent = modelLabel || "";
+      const tracks = pl.tracks || [];
+      document.getElementById("plTracks").innerHTML = tracks.map((t, i) => {
+        const q = `${t.artist || ""} - ${t.title || ""}`;
+        const cover = t.cover ? `<img class="track-cover" src="${escapeHtml(t.cover)}" loading="lazy" />` : `<div class="track-cover"></div>`;
+        const bpmTag = t.bpm ? ` <span style="color:var(--cyan);font-size:11.5px;">· ${t.bpm} BPM</span>` : "";
+        const prevBtn = t.preview
+          ? `<button class="btn btn-sm btn-primary" onclick="playInlinePreview(${i}, '${escapeHtml(t.preview)}')">▶ 30초 듣기</button>`
+          : "";
+        return `
+          <div class="track-card">
+            <div class="track-top">
+              ${cover}
+              <div style="flex:1;min-width:0;">
+                <div class="track-title"><span class="track-num">#${i+1}</span>${escapeHtml(q)}${bpmTag}</div>
+                <div class="track-reason">💡 ${escapeHtml(t.reason || "")}</div>
+              </div>
+            </div>
+            <div class="track-actions">
+              ${prevBtn}
+              <a class="btn btn-sm" href="${escapeHtml(t.youtube_search_url || ('https://www.youtube.com/results?search_query='+encodeURIComponent(q)))}" target="_blank" rel="noopener">▶ YouTube 풀버전</a>
+            </div>
+            <div id="audioSlot_${i}"></div>
+          </div>`;
+      }).join("");
+      document.getElementById("playlistResultWrap").scrollIntoView({ behavior: "smooth" });
+    }
+
+    function playInlinePreview(idx, url) {
+      document.querySelectorAll("[id^='audioSlot_']").forEach(el => el.innerHTML = "");
+      document.getElementById("audioSlot_" + idx).innerHTML = `<audio class="mini-audio" controls autoplay src="${url}"></audio>`;
+    }
+
+    function copyCurrentPlaylist() {
+      if (!STATE.currentPlaylist) return;
+      const pl = STATE.currentPlaylist;
+      const txt = `🎧 ${pl.playlistTitle}\n${pl.description || ""}\n\n` +
+        (pl.tracks || []).map((t, i) => `${String(i+1).padStart(2,'0')}. ${t.artist} - ${t.title}`).join("\n");
+      navigator.clipboard.writeText(txt).then(() => toast("트랙 목록이 복사되었습니다!"));
+    }
+
+    function downloadCurrentJson() {
+      if (!STATE.currentPlaylist) return;
+      const blob = new Blob([JSON.stringify(STATE.currentPlaylist, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = (STATE.currentPlaylist.playlistTitle || "playlist").replace(/[\\/:*?"<>|]/g, "") + ".json";
+      a.click();
+      toast("PC 앱 호환 JSON 파일 저장 완료!");
+    }
+
+    // ===== ACADEMY =====
+    function renderAcademyCats() {
+      const cats = (STATE.config && STATE.config.academy_categories) || {};
+      const keys = Object.keys(cats);
+      if (!STATE.acadCategory && keys.length) STATE.acadCategory = keys[0];
+      document.getElementById("acadCatChips").innerHTML = keys.map(c =>
+        `<button class="chip ${STATE.acadCategory===c?'active':''}" onclick="selectAcadCat('${escapeHtml(c).replace(/'/g,"\\'")}')">${escapeHtml(c)}</button>`
+      ).join("");
+      const meta = cats[STATE.acadCategory] || { desc: "", presets: [] };
+      document.getElementById("acadCatDesc").textContent = "💡 " + meta.desc;
+      document.getElementById("acadPresetChips").innerHTML = meta.presets.map(([lbl, q]) =>
+        `<button class="chip" onclick="runAcadPreset('${escapeHtml(lbl).replace(/'/g,"\\'")}','${escapeHtml(q).replace(/'/g,"\\'")}')">▶ ${escapeHtml(lbl)}</button>`
+      ).join("");
+    }
+
+    function selectAcadCat(c) { STATE.acadCategory = c; renderAcademyCats(); }
+
+    function runAcadPreset(lbl, q) {
+      STATE.acadTopic = lbl;
+      document.getElementById("acadInput").value = q;
+      searchAcademy(q);
+    }
+
+    async function searchAcademy(overrideQ) {
+      const q = (overrideQ || document.getElementById("acadInput").value || "").trim();
+      if (!q) return toast("검색할 테크닉을 입력하거나 버튼을 눌러주세요.");
+      if (!overrideQ) STATE.acadTopic = q;
+      const wrap = document.getElementById("acadResultsWrap");
+      wrap.style.display = "block";
+      document.getElementById("acadResults").innerHTML = `<div class="muted-line">🎬 YouTube DJ 튜토리얼 검색 중...</div>`;
+      try {
+        const res = await fetch("/api/academy/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            query: q,
+            gear: document.getElementById("acadGear").value,
+            lang: document.getElementById("acadLang").value,
+          }),
+        });
+        const d = await res.json();
+        const vids = d.videos || [];
+        document.getElementById("acadResCount").textContent = `${vids.length}개 영상`;
+        if (!vids.length) {
+          document.getElementById("acadResults").innerHTML = `<div class="muted-line">검색 결과가 없습니다.</div>`;
+          return;
+        }
+        window._acadVids = vids;
+        watchVideo(vids[0]);
+        document.getElementById("acadResults").innerHTML = vids.map((v, i) => {
+          const dur = v.duration_text || (v.duration ? `${Math.floor(v.duration/60)}:${String(v.duration%60).padStart(2,'0')}` : "");
+          return `
+            <div class="vid-card">
+              <img class="vid-thumb" src="${escapeHtml(v.thumbnail)}" loading="lazy" onclick="watchVideo(window._acadVids[${i}])" />
+              <div class="vid-info">
+                <div class="vid-title" onclick="watchVideo(window._acadVids[${i}])">${escapeHtml(v.title)}</div>
+                <div class="vid-meta">📺 ${escapeHtml(v.channel)} ${dur ? "· ⏱ "+dur : ""}</div>
+                <div class="row">
+                  <button class="btn btn-sm btn-primary" onclick="watchVideo(window._acadVids[${i}])">▶ 시청</button>
+                  <button class="btn btn-sm" onclick="toggleSaveVid(window._acadVids[${i}])">⭐ 저장</button>
+                </div>
+              </div>
+            </div>`;
+        }).join("");
+      } catch (e) {
+        document.getElementById("acadResults").innerHTML = `<div class="muted-line">⚠️ 검색 오류</div>`;
+      }
+    }
+
+    function extractYtId(v) {
+      if (v.id && v.id.length === 11) return v.id;
+      const m = (v.url || "").match(/(?:v=|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+      return m ? m[1] : "";
+    }
+
+    function watchVideo(v) {
+      STATE.activeVideo = v;
+      const vidId = extractYtId(v);
+      document.getElementById("acadPlayerCard").style.display = "block";
+      document.getElementById("acadIframe").src = vidId ? `https://www.youtube.com/embed/${vidId}?playsinline=1&rel=0` : "";
+      document.getElementById("acadNowTitle").textContent = v.title;
+      document.getElementById("acadYtLink").href = v.url;
+      updateSaveActiveBtn();
+      document.getElementById("acadPlayerCard").scrollIntoView({ behavior: "smooth" });
+    }
+
+    function updateSaveActiveBtn() {
+      if (!STATE.activeVideo) return;
+      const exists = STATE.savedVideos.some(x => x.url === STATE.activeVideo.url);
+      document.getElementById("btnSaveActiveVid").textContent = exists ? "🌟 저장됨 (해제)" : "⭐ 연습 보관함 저장";
+    }
+
+    function toggleSaveActiveVid() { if (STATE.activeVideo) toggleSaveVid(STATE.activeVideo); }
+
+    function toggleSaveVid(v) {
+      const idx = STATE.savedVideos.findIndex(x => x.url === v.url);
+      if (idx >= 0) {
+        STATE.savedVideos.splice(idx, 1);
+        toast("연습 보관함에서 삭제됨");
+      } else {
+        STATE.savedVideos.unshift({ ...v, category: STATE.acadCategory, status: "📌 연습 예정", note: "" });
+        toast("연습 보관함에 저장됨!");
+      }
+      localStorage.setItem("ms_acad_vids", JSON.stringify(STATE.savedVideos));
+      updateSaveActiveBtn();
+    }
+
+    async function generateAcadGuide() {
+      const keys = getKeys();
+      if (!keys.groq && !keys.gemini) {
+        toast("먼저 [⚙️ 설정]에서 API Key를 입력하세요!");
+        return switchTab("settings");
+      }
+      const topic = STATE.acadTopic || document.getElementById("acadInput").value.trim() || STATE.acadCategory;
+      const btn = document.getElementById("btnAcadGuide");
+      btn.disabled = true;
+      btn.textContent = "🤖 AI 코치 가이드 작성 중...";
+      try {
+        const res = await fetch("/api/academy/guide", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            topic,
+            gear: document.getElementById("acadGear").value,
+            groq_key: keys.groq,
+            gemini_key: keys.gemini,
+          }),
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.error || "생성 실패");
+        document.getElementById("acadGuideCard").style.display = "block";
+        document.getElementById("acadGuideModel").textContent = d.model || "";
+        document.getElementById("acadGuideBody").textContent = d.guide || "";
+        document.getElementById("acadGuideCard").scrollIntoView({ behavior: "smooth" });
+      } catch (e) {
+        toast("오류: " + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🤖 현재 테크닉 AI 핵심 연습 가이드 (한국어)";
+      }
+    }
+
+    // ===== VAULT =====
+    function renderVault() {
+      const checklist = (STATE.config && STATE.config.skill_checklist) || [];
+      const done = checklist.filter(s => STATE.skills[s.label]).length;
+      const pct = Math.round((done / Math.max(1, checklist.length)) * 100);
+      document.getElementById("skillStat").textContent = `${done}/${checklist.length} (${pct}%)`;
+      document.getElementById("skillFill").style.width = pct + "%";
+      document.getElementById("skillList").innerHTML = checklist.map((s, i) => {
+        const chk = !!STATE.skills[s.label];
+        return `<label class="chk-row ${chk?'done':''}">
+          <input type="checkbox" ${chk?'checked':''} onchange="toggleSkill(${i})" />
+          <span><b>[${escapeHtml(s.category)}]</b> ${escapeHtml(s.label)}</span>
+        </label>`;
+      }).join("");
+
+      document.getElementById("savedPlCnt").textContent = STATE.savedPlaylists.length + "개";
+      document.getElementById("savedPlList").innerHTML = STATE.savedPlaylists.length
+        ? STATE.savedPlaylists.map((h, i) => `
+          <div class="track-card">
+            <div class="track-title">🎧 ${escapeHtml(h.playlist.playlistTitle || "플레이리스트")} (${(h.playlist.tracks||[]).length}곡)</div>
+            <div class="muted-line">${escapeHtml(h.timestamp)} · ${escapeHtml(h.model || "")}</div>
+            <div class="track-actions">
+              <button class="btn btn-sm btn-primary" onclick="openSavedPl(${i})">열기</button>
+              <button class="btn btn-sm btn-danger" onclick="delSavedPl(${i})">삭제</button>
+            </div>
+          </div>`).join("")
+        : `<div class="muted-line">저장된 AI 플레이리스트가 없습니다.</div>`;
+
+      document.getElementById("savedVidCnt").textContent = STATE.savedVideos.length + "개";
+      document.getElementById("savedVidList").innerHTML = STATE.savedVideos.length
+        ? STATE.savedVideos.map((v, i) => `
+          <div class="track-card">
+            <div class="track-title">🎬 ${escapeHtml(v.title)}</div>
+            <div class="muted-line">${escapeHtml(v.channel || "")}</div>
+            <div class="row" style="margin-top:8px;">
+              <select onchange="updateVidStatus(${i}, this.value)">
+                ${["📌 연습 예정","🔥 연습 중","✅ 마스터 완료"].map(s => `<option ${v.status===s?'selected':''}>${s}</option>`).join("")}
+              </select>
+              <button class="btn btn-sm btn-primary" onclick="openSavedVid(${i})">▶ 시청</button>
+              <button class="btn btn-sm btn-danger" onclick="delSavedVid(${i})">삭제</button>
+            </div>
+          </div>`).join("")
+        : `<div class="muted-line">저장된 아카데미 영상이 없습니다.</div>`;
+    }
+
+    function toggleSkill(i) {
+      const lbl = STATE.config.skill_checklist[i].label;
+      STATE.skills[lbl] = !STATE.skills[lbl];
+      localStorage.setItem("ms_acad_skills", JSON.stringify(STATE.skills));
+      renderVault();
+    }
+    function openSavedPl(i) {
+      const h = STATE.savedPlaylists[i];
+      STATE.currentPlaylist = h.playlist;
+      switchTab("playlist");
+      renderPlaylistResult(h.playlist, h.model);
+    }
+    function delSavedPl(i) {
+      STATE.savedPlaylists.splice(i, 1);
+      localStorage.setItem("ms_pl_hist", JSON.stringify(STATE.savedPlaylists));
+      renderVault();
+    }
+    function updateVidStatus(i, val) {
+      STATE.savedVideos[i].status = val;
+      localStorage.setItem("ms_acad_vids", JSON.stringify(STATE.savedVideos));
+    }
+    function openSavedVid(i) {
+      const v = STATE.savedVideos[i];
+      switchTab("academy");
+      watchVideo(v);
+    }
+    function delSavedVid(i) {
+      STATE.savedVideos.splice(i, 1);
+      localStorage.setItem("ms_acad_vids", JSON.stringify(STATE.savedVideos));
+      renderVault();
+    }
+
+    // ===== SETTINGS =====
+    function saveSettings() {
+      const g = document.getElementById("setGroqKey").value.trim();
+      const m = document.getElementById("setGeminiKey").value.trim();
+      localStorage.setItem("ms_groq_key", g);
+      localStorage.setItem("ms_gemini_key", m);
+      loadModels(true);
+      toast("API Key 저장 및 모델 갱신 완료!");
+    }
+
+    async function init() {
+      const keys = getKeys();
+      document.getElementById("setGroqKey").value = keys.groq;
+      document.getElementById("setGeminiKey").value = keys.gemini;
+      try {
+        const res = await fetch("/api/config");
+        STATE.config = await res.json();
+        document.getElementById("verPill").textContent = "MOBILE v" + STATE.config.version;
+        renderGenres();
+        renderChartChips();
+        renderCountChips();
+        renderAcademyCats();
+      } catch (e) {
+        toast("서버 연결에 실패했습니다.");
+      }
+      loadModels(false);
+    }
+    init();
+  </script>
+</body>
+</html>

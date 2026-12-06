@@ -1,0 +1,12 @@
+streamlit
+yt-dlp @ git+https://github.com/yt-dlp/yt-dlp.git
+librosa
+numpy
+onnxruntime
+requests
+groq
+google-genai
+google-generativeai
+shazamio
+nest-asyncio
+soundfile

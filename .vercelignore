@@ -1,0 +1,13 @@
+app.py
+build/
+release/
+models/
+desktop/
+*.exe
+*.onnx
+*.ico
+.venv/
+__pycache__/
+*.pyc
+requirements-desktop.txt
+render.yaml
