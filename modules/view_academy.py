@@ -11,7 +11,7 @@ except ImportError:
     yt_dlp = None
 
 from modules.storage import load_api_keys, read_json_store, write_json_store
-from modules.ai_models import fetch_live_gemini_models, fetch_live_groq_models
+from modules.ai_models import fetch_live_gemini_models, fetch_live_groq_models, fetch_live_openrouter_models
 
 ACADEMY_CATEGORIES = {
     "🔀 Transition (트랜지션)": {
@@ -30,12 +30,12 @@ ACADEMY_CATEGORIES = {
     "💿 Scratch (스크래치)": {
         "desc": "턴테이블·CDJ·컨트롤러에서 쓰는 입문~고급 스크래치 기법",
         "presets": [
-            ("Baby Scratch", "DJ baby scratch beginner tutorial"),
-            ("Drop / Release", "DJ drop scratch release tutorial"),
-            ("Chirp Scratch", "DJ chirp scratch tutorial"),
-            ("Transformer", "DJ transformer scratch tutorial"),
-            ("Flare Scratch", "DJ 1 click flare scratch tutorial"),
-            ("Crab Scratch", "DJ crab scratch tutorial"),
+            ("Baby Scratch", "DJ baby scratch turntable tutorial"),
+            ("Drop / Release", "DJ drop release scratch turntable tutorial"),
+            ("Chirp Scratch", "DJ chirp scratch turntable tutorial"),
+            ("Transformer", "DJ transformer scratch turntable tutorial"),
+            ("Flare Scratch", "DJ 1 click flare scratch turntable tutorial"),
+            ("Crab Scratch", "DJ crab scratch turntable tutorial"),
             ("Controller Scratch", "DJ controller jog wheel scratch tutorial"),
         ],
     },
@@ -117,10 +117,48 @@ CORE_SKILL_CHECKLIST = [
 ]
 
 
+_NON_DJ_BLOCK_TERMS = (
+    "beatbox", "beat box", "비트박스", "입소리", "소리 강좌", "liproll", "lip roll",
+    "inward bass", "throat bass", "b-box", "swissbeatbox", "gbb",
+    "scratch coding", "스크래치 코딩", "mit scratch", "코딩 강좌", "엔트리",
+    "cat scratch", "고양이 스크래치", "car scratch", "흠집 제거", "기스 제거",
+    "guitar lesson", "기타 강좌", "piano tutorial", "피아노 강좌", "ukulele",
+)
+
+_DJ_RELEVANCE_TERMS = (
+    "dj", "디제", "turntable", "턴테이블", "turntablism", "crossfader", "크로스페이더",
+    "rekordbox", "레코드박스", "serato", "세라토", "pioneer", "파이오니어", "alphatheta",
+    "cdj", "ddj", "xdj", "djm", "flx", "traktor", "vinyl", "바이닐", "jog wheel",
+    "controller", "컨트롤러", "mixing", "믹싱", "transition", "트랜지션", "beatmatch",
+    "crossfader", "carlo", "club ready", "digital dj", "dj tlm", "dj angelo",
+    "dj shortee", "qbert", "beat junkies", "beatjunkies", "ellaskins", "phil harris",
+)
+
+
+def filter_dj_tutorial_videos(videos, query="", limit=12):
+    """Remove off-topic results (e.g., beatbox crab scratch, kids Scratch coding) and prioritize real DJ tutorials."""
+    q_low = (query or "").lower()
+    stop_w = {"dj", "tutorial", "beginner", "turntable", "디제잉", "강의", "강좌", "how", "to"}
+    topic_tokens = [w for w in re.findall(r"[a-z0-9가-힣]{3,}", q_low) if w not in stop_w]
+    kept = []
+    for idx, v in enumerate(videos or []):
+        title_low = (v.get("title") or "").lower()
+        hay = f"{title_low} {(v.get('channel') or '').lower()}"
+        if any(term in hay and term not in q_low for term in _NON_DJ_BLOCK_TERMS):
+            continue
+        dj_hits = min(3, sum(1 for kw in _DJ_RELEVANCE_TERMS if kw in hay))
+        topic_hits = sum(2 for tk in topic_tokens if tk in title_low)
+        kept.append((topic_hits + dj_hits, -idx, v))
+    kept.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [v for _, _, v in kept[:limit]]
+
+
 def _search_dj_tutorial_videos(query, limit=12):
     """Search YouTube for DJ technique tutorial videos cleanly without downloading."""
     if yt_dlp is None:
         return []
+    search_q = query.strip()
+    fetch_n = max(limit + 10, 20)
     opts = {
         "extract_flat": "in_playlist",
         "quiet": True,
@@ -134,7 +172,7 @@ def _search_dj_tutorial_videos(query, limit=12):
     videos = []
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            res = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+            res = ydl.extract_info(f"ytsearch{fetch_n}:{search_q}", download=False)
             for e in (res or {}).get("entries", []):
                 if not e:
                     continue
@@ -158,7 +196,15 @@ def _search_dj_tutorial_videos(query, limit=12):
                 })
     except Exception:
         pass
-    return videos
+    return filter_dj_tutorial_videos(videos, query=query, limit=limit)
+
+
+def _extract_youtube_id(raw):
+    s = str(raw or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+        return s
+    m = re.search(r"(?:v=|youtu\.be/|embed/|shorts/)([A-Za-z0-9_-]{11})", s)
+    return m.group(1) if m else ""
 
 
 def _fmt_dur(sec):
@@ -185,8 +231,9 @@ def _generate_ai_technique_guide(topic, gear_name):
     keys = load_api_keys()
     groq_key = (keys.get("groq") or "").strip()
     gemini_key = (keys.get("gemini") or "").strip()
-    if not groq_key and not gemini_key:
-        return None, "🛠️ 상단 [설정 / API]에서 Groq 또는 Gemini API Key를 저장하면 AI 연습 코치 가이드를 생성할 수 있습니다."
+    or_key = (keys.get("openrouter") or "").strip()
+    if not groq_key and not gemini_key and not or_key:
+        return None, "🛠️ 상단 [설정 / API]에서 Groq, Gemini, 또는 OpenRouter API Key를 저장하면 AI 연습 코치 가이드를 생성할 수 있습니다."
 
     prompt = (
         f"당신은 15년 경력의 한국인 프로 클럽 DJ 강사입니다.\n"
@@ -232,6 +279,29 @@ def _generate_ai_technique_guide(topic, gear_name):
                 return m.generate_content(prompt).text, None
         except Exception as ex:
             return None, f"AI 가이드 생성 실패: {ex}"
+
+    if or_key:
+        try:
+            import requests as _req
+            om, _, _, _ = fetch_live_openrouter_models(or_key)
+            top_o = next(iter(om.values()), "openrouter/free")
+            r = _req.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={"Authorization": f"Bearer {or_key}", "Content-Type": "application/json"},
+                json={
+                    "model": top_o,
+                    "messages": [
+                        {"role": "system", "content": "당신은 친절하고 실전적인 한국인 프로 DJ 강사입니다. 반드시 한국어로 답하세요."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.6,
+                },
+                timeout=45,
+            )
+            if r.status_code == 200:
+                return r.json()["choices"][0]["message"]["content"], None
+        except Exception as ex:
+            return None, f"OpenRouter 가이드 생성 실패: {ex}"
 
     return None, "AI 엔진 호출에 실패했습니다."
 
@@ -385,7 +455,26 @@ def render_academy_view(p):
             st.markdown(f"<div class='bp-sec-head'><span>NOW WATCHING</span> · {active_vid['title']}</div>", unsafe_allow_html=True)
             vp_left, vp_right = st.columns([6.6, 3.4], gap="medium")
             with vp_left:
-                st.video(active_vid["url"])
+                vid_id = _extract_youtube_id(active_vid.get("id")) or _extract_youtube_id(active_vid.get("url"))
+                if vid_id:
+                    embed_url = f"https://www.youtube.com/embed/{vid_id}?rel=0&modestbranding=1&playsinline=1"
+                    st.markdown(
+                        f"""
+                        <div style="position:relative; width:100%; aspect-ratio:16/9; border-radius:8px; overflow:hidden; background:#000;">
+                            <iframe
+                                src="{embed_url}"
+                                title="YouTube DJ Tutorial Player"
+                                style="position:absolute; inset:0; width:100%; height:100%; border:0;"
+                                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                                referrerpolicy="strict-origin-when-cross-origin"
+                                allowfullscreen
+                            ></iframe>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.video(active_vid["url"])
             with vp_right:
                 with st.container(border=True):
                     st.markdown(f"<div style='color:{p['ACCENT']}; font-weight:800; font-size:15px; line-height:1.4; margin-bottom:6px;'>{active_vid['title']}</div>", unsafe_allow_html=True)

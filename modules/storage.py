@@ -64,6 +64,7 @@ def load_desktop_settings():
         "active_format": "MP3",
         "direct_save": True,
         "auto_analyze": True,
+        "embed_artwork": True,
         "save_dir": DEFAULT_DESKTOP_SAVE_DIR,
     }
     saved = read_json_store("settings", {})
@@ -82,6 +83,7 @@ def save_desktop_settings():
             "active_format": st.session_state.get("active_format", "MP3"),
             "direct_save": st.session_state.get("desktop_direct_save", True),
             "auto_analyze": st.session_state.get("desktop_auto_analyze", True),
+            "embed_artwork": st.session_state.get("embed_artwork", True),
             "save_dir": st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR),
         },
     )
@@ -89,27 +91,38 @@ def save_desktop_settings():
 
 def load_api_keys():
     desktop_keys = read_json_store("api_keys", {}) if IS_DESKTOP else {}
+    ss = st.session_state if st is not None else {}
     keys = {
-        "gemini": st.session_state.get("saved_gemini_key", "") or desktop_keys.get("gemini", ""),
-        "groq": st.session_state.get("saved_groq_key", "") or desktop_keys.get("groq", ""),
+        "gemini": ss.get("saved_gemini_key", "") or desktop_keys.get("gemini", ""),
+        "groq": ss.get("saved_groq_key", "") or desktop_keys.get("groq", ""),
+        "openrouter": ss.get("saved_openrouter_key", "") or desktop_keys.get("openrouter", ""),
     }
     try:
-        if not keys["gemini"] and "GEMINI_API_KEY" in st.secrets:
-            keys["gemini"] = st.secrets["GEMINI_API_KEY"]
-        if not keys["groq"] and "GROQ_API_KEY" in st.secrets:
-            keys["groq"] = st.secrets["GROQ_API_KEY"]
+        if st is not None:
+            if not keys["gemini"] and "GEMINI_API_KEY" in st.secrets:
+                keys["gemini"] = st.secrets["GEMINI_API_KEY"]
+            if not keys["groq"] and "GROQ_API_KEY" in st.secrets:
+                keys["groq"] = st.secrets["GROQ_API_KEY"]
+            if not keys["openrouter"] and "OPENROUTER_API_KEY" in st.secrets:
+                keys["openrouter"] = st.secrets["OPENROUTER_API_KEY"]
     except Exception:
         pass
     return keys
 
 
-def save_api_keys(gemini, groq):
-    g_val = str(gemini).strip()
-    q_val = str(groq).strip()
-    st.session_state.saved_gemini_key = g_val
-    st.session_state.saved_groq_key = q_val
+def save_api_keys(gemini, groq, openrouter=None):
+    g_val = str(gemini or "").strip()
+    q_val = str(groq or "").strip()
+    if openrouter is None:
+        o_val = load_api_keys().get("openrouter", "")
+    else:
+        o_val = str(openrouter or "").strip()
+    if st is not None:
+        st.session_state.saved_gemini_key = g_val
+        st.session_state.saved_groq_key = q_val
+        st.session_state.saved_openrouter_key = o_val
     if IS_DESKTOP:
-        write_json_store("api_keys", {"gemini": g_val, "groq": q_val})
+        write_json_store("api_keys", {"gemini": g_val, "groq": q_val, "openrouter": o_val})
     return True
 
 

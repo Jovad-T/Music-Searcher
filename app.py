@@ -55,8 +55,22 @@ from modules.storage import (
 )
 from modules.theme import get_theme_palette, inject_beatport_theme
 from modules.audio_tools import analyze_track_detailed, analyze_track_pro, get_compatible_keys
-from modules.dj_charts import ALL_DJ_GENRES, AVAILABLE_CHART_SOURCES, extract_query_from_dj_pool_url, gather_live_dj_charts
-from modules.ai_models import clear_model_cache, fetch_live_gemini_models, fetch_live_groq_models
+from modules.mixset_builder import build_dj_mixset_mp3
+from modules.dj_charts import (
+    ALL_DJ_GENRES,
+    AVAILABLE_CHART_SOURCES,
+    enforce_must_include_tracks,
+    extract_query_from_dj_pool_url,
+    gather_live_dj_charts,
+    parse_must_include_tracks,
+    resolve_target_track_count,
+)
+from modules.ai_models import (
+    clear_model_cache,
+    fetch_live_gemini_models,
+    fetch_live_groq_models,
+    fetch_live_openrouter_models,
+)
 from modules.view_library import render_library_view
 from modules.view_clips import render_clips_view
 from modules.view_career import render_career_view
@@ -66,7 +80,7 @@ try:
 except Exception:
     ensure_embedded_mobile_server = None
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.9.2"
 
 # 콘솔 경고문 숨김 처리
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -370,7 +384,12 @@ def process_downloaded_file(i_dict, target_codec, orig_file, down_dir):
         temp_filepath = new_file + f".temp{target_ext}"
         cmd = ['ffmpeg', '-y', '-i', new_file]
         if artist_tag: cmd.extend(['-metadata', f'artist={artist_tag}'])
-        cmd.extend(['-metadata', f'title={title_tag}', '-codec', 'copy', temp_filepath])
+        cmd.extend(['-metadata', f'title={title_tag}', '-codec', 'copy'])
+        if target_codec == 'mp3':
+            cmd.extend(['-write_xing', '0', '-id3v2_version', '3'])
+        elif target_codec == 'aiff':
+            cmd.extend(['-write_id3v2', '1', '-id3v2_version', '3'])
+        cmd.append(temp_filepath)
         try:
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=SUBPROCESS_FLAGS)
             if os.path.exists(temp_filepath): os.replace(temp_filepath, new_file)
@@ -525,8 +544,165 @@ def fetch_and_analyze_single_track(full_name, target_dir):
 
 inject_beatport_theme(palette)
 
+def _format_to_codec(active_fmt):
+    fmt = str(active_fmt or "MP3").upper()
+    if fmt == "FLAC":
+        return "flac"
+    if fmt == "AIFF":
+        return "aiff"
+    return "mp3"
+
+
+def _codec_to_mime(target_codec):
+    if target_codec == "flac":
+        return "audio/flac"
+    if target_codec == "aiff":
+        return "audio/aiff"
+    return "audio/mpeg"
+
+
+def _format_quality_label(active_fmt):
+    fmt = str(active_fmt or "MP3").upper()
+    if fmt == "FLAC":
+        return "Lossless"
+    if fmt == "AIFF":
+        return "16bit 44.1k"
+    return "320 kbps"
+
+
+def _estimate_size_mb(duration, active_fmt):
+    if not duration:
+        return "- MB"
+    fmt = str(active_fmt or "MP3").upper()
+    if fmt == "AIFF":
+        mb = (duration * 44100 * 2 * 2) / (1024 * 1024)
+    elif fmt == "FLAC":
+        mb = (duration * 850 * 1000 / 8) / (1024 * 1024)
+    else:
+        mb = (duration * 320 * 1000 / 8) / (1024 * 1024)
+    return f"{mb:.1f} MB"
+
+
+def _fetch_cover_art_file(clean_title, i_dict, work_dir):
+    """Find the best square cover art: official Deezer/iTunes album art first, then the YouTube/SoundCloud thumbnail (center-cropped)."""
+    import io
+    from PIL import Image
+
+    raw_bytes = None
+    q = re.sub(r"\[.*?\]|\((?:official|lyric|audio|video|mv|hd|4k)[^)]*\)", "", clean_title or "", flags=re.I).strip()
+    q_toks = _track_match_tokens(q)
+
+    def _good_match(cand_text):
+        if not q_toks:
+            return False
+        return len(q_toks & _track_match_tokens(cand_text)) / max(1, len(q_toks)) >= 0.6
+
+    # 1. Deezer official album cover (1000x1000)
+    if q:
+        try:
+            r = requests.get("https://api.deezer.com/search", params={"q": q, "limit": 5}, timeout=5)
+            if r.status_code == 200:
+                for item in r.json().get("data", []):
+                    cand = f"{(item.get('artist') or {}).get('name', '')} {item.get('title', '')}"
+                    cover_url = (item.get("album") or {}).get("cover_xl") or (item.get("album") or {}).get("cover_big")
+                    if cover_url and _good_match(cand):
+                        cr = requests.get(cover_url, timeout=8)
+                        if cr.status_code == 200 and len(cr.content) > 5000:
+                            raw_bytes = cr.content
+                        break
+        except Exception:
+            pass
+
+    # 2. iTunes official artwork (1000x1000)
+    if raw_bytes is None and q:
+        try:
+            r = requests.get("https://itunes.apple.com/search", params={"term": q, "entity": "song", "limit": 5}, timeout=5)
+            if r.status_code == 200:
+                for item in r.json().get("results", []):
+                    cand = f"{item.get('artistName', '')} {item.get('trackName', '')}"
+                    art = item.get("artworkUrl100")
+                    if art and _good_match(cand):
+                        cr = requests.get(art.replace("100x100bb", "1000x1000bb"), timeout=8)
+                        if cr.status_code == 200 and len(cr.content) > 5000:
+                            raw_bytes = cr.content
+                        break
+        except Exception:
+            pass
+
+    # 3. Source thumbnail (YouTube maxres -> hq, SoundCloud artwork)
+    if raw_bytes is None and i_dict:
+        thumb_urls = []
+        vid_id = i_dict.get("id") or ""
+        if "youtube" in str(i_dict.get("extractor", "")).lower() and len(vid_id) == 11:
+            thumb_urls += [f"https://i.ytimg.com/vi/{vid_id}/maxresdefault.jpg", f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"]
+        thumbs = sorted(
+            [t for t in (i_dict.get("thumbnails") or []) if t.get("url")],
+            key=lambda t: (t.get("width") or 0) * (t.get("height") or 0),
+            reverse=True,
+        )
+        thumb_urls += [t["url"] for t in thumbs[:3]]
+        if i_dict.get("thumbnail"):
+            thumb_urls.append(i_dict["thumbnail"])
+        for tu in thumb_urls:
+            try:
+                tr = requests.get(tu, timeout=8)
+                if tr.status_code == 200 and len(tr.content) > 3000:
+                    raw_bytes = tr.content
+                    break
+            except Exception:
+                continue
+
+    if not raw_bytes:
+        return None
+
+    try:
+        img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        w, h = img.size
+        side = min(w, h)
+        if abs(w - h) > 4:
+            left, top = (w - side) // 2, (h - side) // 2
+            img = img.crop((left, top, left + side, top + side))
+        if side > 1000:
+            img = img.resize((1000, 1000), Image.LANCZOS)
+        out_path = os.path.join(work_dir, f"cover_{uuid.uuid4().hex[:8]}.jpg")
+        img.save(out_path, "JPEG", quality=92)
+        return out_path
+    except Exception:
+        return None
+
+
+def _embed_cover_art(audio_path, target_codec, cover_path):
+    """Embed cover art as ID3 APIC (MP3/AIFF) or FLAC PICTURE block so Rekordbox / Serato / CDJ / XDJ show artwork."""
+    if not cover_path or not os.path.exists(cover_path) or not os.path.exists(audio_path):
+        return False
+    ext_f = os.path.splitext(audio_path)[1]
+    tmp_out = audio_path + f".art{ext_f}"
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-i", audio_path, "-i", cover_path,
+        "-map", "0:a", "-map", "1:v", "-c:a", "copy", "-c:v", "mjpeg",
+        "-disposition:v", "attached_pic",
+        "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)",
+    ]
+    if target_codec == "mp3":
+        cmd += ["-id3v2_version", "3", "-write_xing", "0"]
+    elif target_codec == "aiff":
+        cmd += ["-write_id3v2", "1", "-id3v2_version", "3"]
+    cmd.append(tmp_out)
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=SUBPROCESS_FLAGS, timeout=60)
+        if res.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 0:
+            os.replace(tmp_out, audio_path)
+            return True
+    except Exception:
+        pass
+    if os.path.exists(tmp_out):
+        try: os.remove(tmp_out)
+        except Exception: pass
+    return False
+
+
 def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, down_dir, prog_bar):
-    """Download, encode to MP3/FLAC, tag metadata, and optionally run fast BPM/Key analysis with live 4-stage progress."""
+    """Download, encode to MP3/FLAC/AIFF, tag metadata, and optionally run fast BPM/Key analysis with live 4-stage progress."""
     def _fmt_speed(spd):
         if not spd:
             return ""
@@ -556,7 +732,8 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
     def postprocessor_hook(d):
         p_status = d.get("status")
         if p_status in ("started", "processing"):
-            prog_bar.progress(0.76, text=f"🎛️ {active_fmt} ({'Lossless' if target_codec == 'flac' else '320kbps'}) 인코딩 중...")
+            q_lbl = "Lossless" if target_codec == "flac" else ("16-bit 44.1kHz PCM" if target_codec == "aiff" else "320kbps")
+            prog_bar.progress(0.76, text=f"🎛️ {active_fmt} ({q_lbl}) 인코딩 중...")
         elif p_status == "finished":
             prog_bar.progress(0.84, text="🏷️ ID3 메타데이터 태그 적용 중...")
 
@@ -569,7 +746,6 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
     ydl_opts = {
         "format": "bestaudio/best",
         "outtmpl": os.path.join(down_dir, f"{safe_prefix}_{tmp_token}.%(ext)s"),
-        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": target_codec}],
         "quiet": True,
         "geo_bypass": True,
         "nocheckcertificate": True,
@@ -584,8 +760,9 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
     if not is_sc:
         ydl_opts["extractor_args"] = {"youtube": {"client": ["ios", "web"]}}
         ydl_opts.update(_ytdlp_js_opts())
+
     if target_codec == "mp3":
-        ydl_opts["postprocessors"][0]["preferredquality"] = "320"
+        ydl_opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "320"}]
         ydl_opts["postprocessor_args"] = {
             "ffmpeg": [
                 "-ar", "44100", "-ac", "2", "-b:a", "320k",
@@ -593,7 +770,8 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
                 "-write_xing", "0", "-id3v2_version", "3",
             ]
         }
-    else:
+    elif target_codec == "flac":
+        ydl_opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "flac"}]
         ydl_opts["postprocessor_args"] = {
             "ffmpeg": ["-ar", "44100", "-ac", "2", "-af", "aresample=async=1:first_pts=0"]
         }
@@ -601,14 +779,36 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         i_dict = ydl.extract_info(url, download=True)
         orig_file = ydl.prepare_filename(i_dict)
-        clean_t, final_file_path = process_downloaded_file(i_dict, target_codec, orig_file, down_dir)
+
+    if target_codec == "aiff":
+        prog_bar.progress(0.76, text="🎛️ AIFF (16-bit 44.1kHz PCM · CDJ/XDJ 표준) 인코딩 중...")
+        aiff_file = os.path.splitext(orig_file)[0] + ".aiff"
+        conv_res = subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", orig_file,
+                "-vn", "-c:a", "pcm_s16be", "-ar", "44100", "-ac", "2",
+                "-af", "aresample=async=1:first_pts=0",
+                "-write_id3v2", "1", "-id3v2_version", "3",
+                "-f", "aiff", aiff_file,
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            creationflags=SUBPROCESS_FLAGS, timeout=180,
+        )
+        if conv_res.returncode != 0 or not os.path.exists(aiff_file):
+            raise RuntimeError(f"AIFF 변환 실패: {(conv_res.stderr or '').strip()[:140]}")
+        if orig_file != aiff_file and os.path.exists(orig_file):
+            try: os.remove(orig_file)
+            except Exception: pass
+        prog_bar.progress(0.84, text="🏷️ ID3 메타데이터 태그 적용 중...")
+
+    clean_t, final_file_path = process_downloaded_file(i_dict, target_codec, orig_file, down_dir)
 
     det = None
     if st.session_state.get("desktop_auto_analyze", True) and os.path.exists(final_file_path):
         prog_bar.progress(0.87, text="🧠 KeyNet AI · 3구간 정밀 BPM · Deezer 교차 검증 중...")
         det = analyze_track_detailed(final_file_path, track_query=clean_t, prefer_tags=False)
         if det and det.get("bpm") and det.get("camelot"):
-            # Embed TBPM & TKEY directly into MP3/FLAC so Rekordbox/Serato read them immediately
+            # Embed TBPM & TKEY directly into MP3/FLAC/AIFF so Rekordbox/Serato/XDJ read them immediately
             ext_f = os.path.splitext(final_file_path)[1]
             tag_tmp = final_file_path + f".tagged{ext_f}"
             t_cmd = [
@@ -621,6 +821,9 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
             ]
             if target_codec == "mp3":
                 t_cmd.extend(["-write_xing", "0", "-id3v2_version", "3"])
+            elif target_codec == "aiff":
+                t_cmd.extend(["-write_id3v2", "1", "-id3v2_version", "3"])
+            t_cmd[t_cmd.index("-codec"):t_cmd.index("-codec")] = ["-map", "0"]
             t_cmd.append(tag_tmp)
             try:
                 subprocess.run(t_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=SUBPROCESS_FLAGS, timeout=20)
@@ -632,6 +835,19 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
                         os.remove(tag_tmp)
                 except Exception:
                     pass
+
+    if st.session_state.get("embed_artwork", True) and os.path.exists(final_file_path):
+        prog_bar.progress(0.94, text="🖼️ 앨범 아트워크 검색 · 삽입 중...")
+        cover_file = None
+        try:
+            cover_file = _fetch_cover_art_file(clean_t, i_dict, down_dir)
+            _embed_cover_art(final_file_path, target_codec, cover_file)
+        except Exception:
+            pass
+        finally:
+            if cover_file and os.path.exists(cover_file):
+                try: os.remove(cover_file)
+                except Exception: pass
 
     prog_bar.progress(0.97, text="💾 파일 저장 마무리 중...")
     return clean_t, final_file_path, det
@@ -652,12 +868,198 @@ def _format_analysis_badge(det):
     )
 
 
+def _download_track_audio_fast(query, tmp_dir, tag):
+    """Download raw audio stream quickly for DJ mixset assembly (YouTube -> SoundCloud fallback)."""
+    cands = fetch_tracks("YouTube", query)
+    valid = [v for v in cands if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720]
+    if not valid:
+        sc_cands = fetch_tracks("SoundCloud", query)
+        valid = [v for v in sc_cands if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720]
+    if not valid:
+        return None
+
+    url = valid[0]["url"]
+    is_sc = "soundcloud" in str(url).lower()
+    out_tmpl = os.path.join(tmp_dir, f"mixsrc_{tag}_{uuid.uuid4().hex[:6]}.%(ext)s")
+    opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+        "outtmpl": out_tmpl,
+        "quiet": True,
+        "geo_bypass": True,
+        "nocheckcertificate": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 18,
+        "source_address": "0.0.0.0",
+    }
+    if not is_sc:
+        opts["extractor_args"] = {"youtube": {"client": ["ios", "web"]}}
+        opts.update(_ytdlp_js_opts())
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        fpath = ydl.prepare_filename(info)
+    if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 15000:
+        return fpath
+    return None
+
+
+def _render_mixset_builder_panel(playlist_title, track_entries, key_prefix, is_local_files=False):
+    """Render Pro DJ Auto-Mixset MP3 generator UI (Beatmatch + EQ Bass Swap / Filter Sweep / Echo Out + Timestamp Tracklist)."""
+    with st.expander("🎚️ DJ 자동 믹스셋 MP3 제작 (비트매칭 · Pro FX 트랜지션 · 320kbps)", expanded=False):
+        st.caption("선택한 플레이리스트 곡들을 무음 제거·음량 평준화·BPM 동기화·프로 DJ 트랜지션(EQ Bass Swap / Filter Sweep / Echo Out)으로 하나의 320kbps MP3 믹스셋 음원으로 자동 제작합니다.")
+        mc1, mc2, mc3, mc4 = st.columns([3.0, 2.8, 2.1, 2.1])
+        with mc1:
+            mix_style_lbl = st.selectbox(
+                "믹스 스타일",
+                ["🎧 Full Club Blend (전체 곡)", "⚡ Highlight Mix (곡당 ~1분 45초)"],
+                key=f"mx_style_{key_prefix}",
+            )
+            mix_style = "highlight" if "Highlight" in mix_style_lbl else "club_full"
+        with mc2:
+            fx_lbl = st.selectbox(
+                "트랜지션 기법 (FX)",
+                [
+                    "⚡ Auto Pro DJ (자동 스마트 조합)",
+                    "🎛️ EQ Bass Swap (클럽 표준)",
+                    "🌊 Filter Sweep (하이패스 스윕)",
+                    "🔊 Echo Out (1/2박 에코 아웃)",
+                ],
+                key=f"mx_fx_{key_prefix}",
+            )
+            tx_mode = (
+                "eq_swap" if "EQ Bass" in fx_lbl
+                else ("filter_sweep" if "Filter Sweep" in fx_lbl
+                      else ("echo_out" if "Echo Out" in fx_lbl else "auto_pro"))
+            )
+        with mc3:
+            ov_lbl = st.selectbox(
+                "겹침 길이",
+                ["16박 (권장)", "8박 (빠름)", "32박 (롱블렌드)"],
+                key=f"mx_ov_{key_prefix}",
+            )
+            ov_beats = 8 if "8박" in ov_lbl else (32 if "32박" in ov_lbl else 16)
+        with mc4:
+            bpm_mode = st.selectbox(
+                "BPM 동기화",
+                ["자동 매칭", "122 BPM", "124 BPM", "126 BPM", "128 BPM", "130 BPM"],
+                key=f"mx_bpm_{key_prefix}",
+            )
+            m_bpm = None
+            if "BPM" in bpm_mode:
+                m_bpm = float(bpm_mode.split()[0])
+
+        res_state_key = f"mixset_result_{key_prefix}"
+        if st.button(
+            f"🎚️ 총 {len(track_entries)}곡 원클릭 DJ 믹스셋 MP3 생성하기",
+            type="primary",
+            use_container_width=True,
+            key=f"btn_build_mixset_{key_prefix}",
+        ):
+            save_root = st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR) if IS_DESKTOP else st.session_state.local_dir
+            mix_dir = os.path.join(save_root, "Mixsets")
+            os.makedirs(mix_dir, exist_ok=True)
+            safe_title = re.sub(r'[\\*?:"<>|/]', "", playlist_title or "AI_DJ_Mixset").strip() or "AI_DJ_Mixset"
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+            out_mp3 = os.path.join(mix_dir, f"{safe_title}_{stamp}_Mixset.mp3")
+
+            prog_bar = st.progress(0.0, text="⏳ 믹스셋 제작 준비 중...")
+            temp_dl_dir = None
+            skipped = []
+            try:
+                ready_items = []
+                if is_local_files:
+                    for it in track_entries:
+                        if it.get("path") and os.path.exists(it["path"]):
+                            ready_items.append(it)
+                        else:
+                            skipped.append(it.get("name", "unknown"))
+                else:
+                    temp_dl_dir = tempfile.mkdtemp(prefix="ms_mixsrc_")
+                    n_tr = max(1, len(track_entries))
+                    for idx, it in enumerate(track_entries, start=1):
+                        q_name = it["name"]
+                        prog_bar.progress(
+                            0.02 + 0.48 * ((idx - 1) / n_tr),
+                            text=f"⬇️ [{idx}/{n_tr}] 음원 확보 중: {q_name}",
+                        )
+                        try:
+                            fpath = _download_track_audio_fast(q_name, temp_dl_dir, f"{idx:02d}")
+                            if fpath:
+                                ready_items.append({"name": q_name, "path": fpath, "bpm": it.get("bpm")})
+                            else:
+                                skipped.append(q_name)
+                        except Exception:
+                            skipped.append(q_name)
+
+                if len(ready_items) < 2:
+                    prog_bar.empty()
+                    st.error("믹스셋을 만들 수 있는 음원이 2곡 미만입니다. 공개 음원 검색 결과를 확인해주세요.")
+                else:
+                    def _on_mix_prog(frac, msg):
+                        mapped = (0.50 + frac * 0.50) if not is_local_files else frac
+                        prog_bar.progress(min(1.0, max(0.0, mapped)), text=msg)
+
+                    mix_res = build_dj_mixset_mp3(
+                        ready_items,
+                        out_mp3,
+                        style=mix_style,
+                        overlap_beats=ov_beats,
+                        master_bpm=m_bpm,
+                        transition_mode=tx_mode,
+                        progress_cb=_on_mix_prog,
+                    )
+                    mix_res["skipped"] = skipped
+                    st.session_state[res_state_key] = mix_res
+                    prog_bar.empty()
+            except Exception as ex:
+                prog_bar.empty()
+                st.error(f"믹스셋 생성 중 오류가 발생했습니다: {ex}")
+            finally:
+                if temp_dl_dir and os.path.isdir(temp_dl_dir):
+                    shutil.rmtree(temp_dl_dir, ignore_errors=True)
+
+        if st.session_state.get(res_state_key):
+            mr = st.session_state[res_state_key]
+            if os.path.exists(mr["mp3_path"]):
+                st.success(
+                    f"🎉 DJ 믹스셋 MP3 완성! (총 길이 **{mr['duration_str']}** · {len(mr['timestamps'])}곡 믹싱)\n\n"
+                    f"📁 저장 위치: `{mr['mp3_path']}`"
+                )
+                if mr.get("skipped"):
+                    st.warning("공개 음원을 찾지 못해 건너뛴 곡: " + ", ".join(mr["skipped"][:8]))
+
+                rb1, rb2 = st.columns(2)
+                with rb1:
+                    if IS_DESKTOP:
+                        if st.button("📂 믹스셋 폴더 열기", key=f"open_mx_dir_{key_prefix}", use_container_width=True):
+                            open_local_folder(os.path.dirname(mr["mp3_path"]))
+                with rb2:
+                    tl_txt = "\n".join(
+                        f"{t['time']}  {t['name']}  [{t['bpm']} BPM]" + (f"  ({t['fx']})" if t.get("fx") else "")
+                        for t in mr["timestamps"]
+                    )
+                    st.download_button(
+                        "📄 타임스탬프 트랙리스트 (.txt)",
+                        data=tl_txt,
+                        file_name=os.path.basename(mr["tracklist_path"]),
+                        mime="text/plain",
+                        use_container_width=True,
+                        key=f"dl_mx_tl_{key_prefix}",
+                    )
+
+                with open(mr["mp3_path"], "rb") as mf:
+                    st.audio(mf.read(), format="audio/mp3")
+
+                st.markdown("**⏱ YouTube / Mixcloud용 타임스탬프 트랙리스트**")
+                st.code(tl_txt, language=None)
+
+
 def _batch_download_playlist_in_order(playlist_title, track_queries, active_fmt, base_save_dir):
     """Download an AI playlist in exact play order (01_, 02_, ...) into a dedicated subfolder + Rekordbox M3U8."""
     safe_pl = re.sub(r'[\\*?:"<>|/]', "", playlist_title or "AI_Playlist").strip() or "AI_Playlist"
     out_folder = os.path.join(base_save_dir, safe_pl)
     os.makedirs(out_folder, exist_ok=True)
-    target_codec = "flac" if active_fmt == "FLAC" else "mp3"
+    target_codec = _format_to_codec(active_fmt)
 
     prog_slot = st.empty()
     sub_prog_slot = st.empty()
@@ -766,7 +1168,7 @@ def render_inline_search_box(target_id):
                 if st.session_state.get(f"_trig_inl_dl_{unique_k}"):
                     st.session_state[f"_trig_inl_dl_{unique_k}"] = False
                     active_fmt = st.session_state.get('active_format', 'MP3')
-                    target_codec = 'flac' if active_fmt == 'FLAC' else 'mp3'
+                    target_codec = _format_to_codec(active_fmt)
                     dl_prog = inl_prog_slot.progress(0.0, text="⏳ 추출 준비 중...")
                     try:
                         clean_t, final_file_path, det = _extract_audio_with_progress(
@@ -788,7 +1190,7 @@ def render_inline_search_box(target_id):
                                     st.session_state.ready_downloads[unique_k] = {
                                         "bytes": f_bytes.read(),
                                         "filename": f"{clean_t}.{target_codec}",
-                                        "mime": "audio/flac" if target_codec == "flac" else "audio/mpeg"
+                                        "mime": _codec_to_mime(target_codec)
                                     }
                                 try: os.remove(final_file_path)
                                 except: pass
@@ -828,9 +1230,10 @@ def trigger_search(query_str):
 def save_key_callback():
     curr_gemini = st.session_state.get("gemini_api_key_input", "").strip()
     curr_groq = st.session_state.get("groq_api_key_input", "").strip()
+    curr_or = st.session_state.get("openrouter_api_key_input", "").strip()
     
-    if curr_gemini or curr_groq:
-        save_api_keys(curr_gemini, curr_groq)
+    if curr_gemini or curr_groq or curr_or:
+        save_api_keys(curr_gemini, curr_groq, curr_or)
         clear_model_cache()
         st.session_state.force_refresh_models = True
         st.session_state.key_save_status = "success"
@@ -841,6 +1244,7 @@ def save_key_callback():
 _desktop_cfg = load_desktop_settings() if IS_DESKTOP else {}
 if 'desktop_direct_save' not in st.session_state: st.session_state.desktop_direct_save = _desktop_cfg.get("direct_save", True)
 if 'desktop_auto_analyze' not in st.session_state: st.session_state.desktop_auto_analyze = _desktop_cfg.get("auto_analyze", True)
+if 'embed_artwork' not in st.session_state: st.session_state.embed_artwork = _desktop_cfg.get("embed_artwork", True)
 if 'desktop_save_dir' not in st.session_state: st.session_state.desktop_save_dir = _desktop_cfg.get("save_dir", DEFAULT_DESKTOP_SAVE_DIR)
 if 'bookmarks' not in st.session_state: st.session_state.bookmarks = load_bookmarks()
 if 'ai_history' not in st.session_state: st.session_state.ai_history = load_ai_history()
@@ -862,6 +1266,7 @@ if 'local_dir' not in st.session_state: st.session_state.local_dir = CLOUD_TEMP_
 global_loaded_keys = load_api_keys()
 if 'gemini_api_key_input' not in st.session_state: st.session_state.gemini_api_key_input = global_loaded_keys.get("gemini", "")
 if 'groq_api_key_input' not in st.session_state: st.session_state.groq_api_key_input = global_loaded_keys.get("groq", "")
+if 'openrouter_api_key_input' not in st.session_state: st.session_state.openrouter_api_key_input = global_loaded_keys.get("openrouter", "")
 
 if 'inline_search_target' not in st.session_state: st.session_state.inline_search_target = None
 if 'inline_search_results' not in st.session_state: st.session_state.inline_search_results = []
@@ -939,15 +1344,20 @@ for col, (v_key, v_lbl) in zip(nav_cols, nav_items):
 # ==========================================
 # 🚀 2. 컴팩트 유틸리티 바 (포맷 · Soundeo 분할 · 50:50 창 · 모바일 QR · 저장폴더 · 테마 · 설정)
 # ==========================================
-u1, u2, u_sd1, u_sd2, u_mob, u4, u5, u6 = st.columns([0.75, 0.75, 1.65, 1.55, 1.4, 1.3, 1.0, 1.5])
+u1, u2, u3, u_sd1, u_sd2, u_mob, u4, u5, u6 = st.columns([0.65, 0.72, 0.72, 1.55, 1.5, 1.35, 1.25, 0.92, 1.34])
 with u1:
-    if st.button("MP3", type="primary" if st.session_state.active_format == "MP3" else "secondary", use_container_width=True, key="fmt_mp3_global"):
+    if st.button("MP3", type="primary" if st.session_state.active_format == "MP3" else "secondary", use_container_width=True, key="fmt_mp3_global", help="320kbps MP3 · 호환성 최고 · 용량 가벼움"):
         st.session_state.active_format = "MP3"
         save_desktop_settings()
         st.rerun()
 with u2:
-    if st.button("FLAC", type="primary" if st.session_state.active_format == "FLAC" else "secondary", use_container_width=True, key="fmt_flac_global"):
+    if st.button("FLAC", type="primary" if st.session_state.active_format == "FLAC" else "secondary", use_container_width=True, key="fmt_flac_global", help="무손실 압축 FLAC (XDJ-RX3 / CDJ-3000 지원)"):
         st.session_state.active_format = "FLAC"
+        save_desktop_settings()
+        st.rerun()
+with u3:
+    if st.button("AIFF", type="primary" if st.session_state.active_format == "AIFF" else "secondary", use_container_width=True, key="fmt_aiff_global", help="무압축 16-bit 44.1kHz AIFF + ID3 태그 (XDJ-RX3 · 모든 CDJ 클럽 표준)"):
+        st.session_state.active_format = "AIFF"
         save_desktop_settings()
         st.rerun()
 with u_sd1:
@@ -1074,12 +1484,14 @@ with u6:
         cur_keys = load_api_keys()
         pop_gemini = st.text_input("Gemini API Key", value=cur_keys.get("gemini", ""), type="password", key="pop_gemini_key")
         pop_groq = st.text_input("Groq API Key", value=cur_keys.get("groq", ""), type="password", key="pop_groq_key")
+        pop_or = st.text_input("OpenRouter API Key (선택 · Claude/GPT/무료)", value=cur_keys.get("openrouter", ""), type="password", placeholder="sk-or-...", key="pop_or_key")
         if st.button("💾 API Key 저장", key="btn_save_keys_pop", use_container_width=True):
-            save_api_keys(pop_gemini, pop_groq)
+            save_api_keys(pop_gemini, pop_groq, pop_or)
             clear_model_cache()
             st.session_state.force_refresh_models = True
             st.session_state.gemini_api_key_input = pop_gemini.strip()
             st.session_state.groq_api_key_input = pop_groq.strip()
+            st.session_state.openrouter_api_key_input = pop_or.strip()
             st.success("API Key가 저장되고 최신 모델 목록이 새로고침됩니다!")
 
         if IS_DESKTOP:
@@ -1096,6 +1508,12 @@ with u6:
                 key="toggle_desktop_auto_analyze",
                 help="끄면 BPM/Key 분석을 건너뛰고 즉시 저장됩니다.",
             )
+            new_embed_art = st.toggle(
+                "🖼️ 앨범 아트워크 자동 삽입 (MP3 · FLAC · AIFF)",
+                value=st.session_state.get("embed_artwork", True),
+                key="toggle_embed_artwork",
+                help="Deezer/iTunes 공식 앨범 커버(최대 1000px)를 우선 찾고, 없으면 YouTube/SoundCloud 썸네일을 정사각형으로 잘라 파일에 넣습니다. Rekordbox · CDJ · XDJ에서 표시됩니다.",
+            )
             if "pending_desktop_save_dir" in st.session_state:
                 st.session_state.input_desktop_save_dir = st.session_state.pop("pending_desktop_save_dir")
             elif "input_desktop_save_dir" not in st.session_state:
@@ -1108,10 +1526,12 @@ with u6:
             if (
                 new_direct != st.session_state.get("desktop_direct_save")
                 or new_auto_analyze != st.session_state.get("desktop_auto_analyze")
+                or new_embed_art != st.session_state.get("embed_artwork", True)
                 or new_dir.strip() != st.session_state.get("desktop_save_dir")
             ):
                 st.session_state.desktop_direct_save = new_direct
                 st.session_state.desktop_auto_analyze = new_auto_analyze
+                st.session_state.embed_artwork = new_embed_art
                 if new_dir.strip():
                     st.session_state.desktop_save_dir = new_dir.strip()
                 save_desktop_settings()
@@ -1192,7 +1612,7 @@ elif st.session_state.current_view == "AI":
         with col_bpm: target_bpm_range = st.slider("🎚 목표 BPM 범위", min_value=60, max_value=220, value=(default_min, default_max), step=1)
             
         st.markdown("<br>", unsafe_allow_html=True)
-        uploaded_files = st.file_uploader("🎵 분석할 음원 파일 추가 (여러 파일 동시 선택 및 드래그 앤 드롭 가능)", type=["mp3", "flac", "wav"], accept_multiple_files=True, key=f"mix_uploader_{st.session_state.uploader_key}")
+        uploaded_files = st.file_uploader("🎵 분석할 음원 파일 추가 (여러 파일 동시 선택 및 드래그 앤 드롭 가능)", type=["mp3", "flac", "aiff", "aif", "wav"], accept_multiple_files=True, key=f"mix_uploader_{st.session_state.uploader_key}")
         
         if uploaded_files:
             current_names = [t['name'] for t in st.session_state.custom_playlist]
@@ -1200,17 +1620,20 @@ elif st.session_state.current_view == "AI":
                 if f.name not in current_names:
                     with st.spinner(f"오디오 정밀 스캔 중: {f.name}"):
                         ext_suffix = os.path.splitext(f.name)[1] or ".mp3"
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=ext_suffix) as tmp:
+                        os.makedirs(st.session_state.local_dir, exist_ok=True)
+                        saved_tmp = os.path.join(st.session_state.local_dir, f"upload_{uuid.uuid4().hex[:8]}{ext_suffix}")
+                        with open(saved_tmp, "wb") as tmp:
                             tmp.write(f.getvalue())
-                            tmp_path = tmp.name
-                        bpm, rb_key, camelot, cues, duration = analyze_track_pro(tmp_path)
-                        try: os.remove(tmp_path)
-                        except Exception: pass
+                        bpm, rb_key, camelot, cues, duration = analyze_track_pro(saved_tmp)
                         if bpm and camelot:
                             st.session_state.custom_playlist.append({
                                 "name": f.name, "bpm": bpm, "key": rb_key, "camelot": camelot,
-                                "comp_keys": get_compatible_keys(camelot), "cues": cues, "duration": duration
+                                "comp_keys": get_compatible_keys(camelot), "cues": cues, "duration": duration,
+                                "path": saved_tmp,
                             })
+                        else:
+                            try: os.remove(saved_tmp)
+                            except Exception: pass
             st.session_state.uploader_key += 1
             st.rerun()
 
@@ -1296,6 +1719,10 @@ elif st.session_state.current_view == "AI":
                             )
                             seq_elements.append(divider)
                     st.markdown("".join(seq_elements), unsafe_allow_html=True)
+                    if len(mix_seq) >= 2:
+                        st.markdown("<br>", unsafe_allow_html=True)
+                        _local_mix_entries = [{"name": t["name"], "path": t.get("path"), "bpm": t.get("bpm")} for t in mix_seq]
+                        _render_mixset_builder_panel("My_Local_Harmonic_Mixset", _local_mix_entries, "tab1_local", is_local_files=True)
 
     with tab2:
         st.markdown(f"<br><p style='color:{C_ACCENT}; font-weight:700; margin-bottom:10px;'>✨ 자연어 & 레퍼런스 기반 플레이리스트 큐레이션</p>", unsafe_allow_html=True)
@@ -1303,13 +1730,16 @@ elif st.session_state.current_view == "AI":
         
         saved_keys = load_api_keys()
         
-        col_groq, col_gemini, col_save = st.columns([4.2, 4.2, 1.6])
+        col_groq, col_gemini, col_or, col_save = st.columns([3.0, 3.0, 3.0, 1.4])
         with col_groq:
-            api_key_groq = st.text_input("⚡ Groq API Key (초고속 엔진)", type="password", placeholder="gsk_...", key="groq_api_key_input")
-            if saved_keys.get("groq"): st.markdown(f"<span style='color:{C_SUCCESS}; font-size:13px; font-weight:600;'>✓ 현재 세션에 적용됨 ({saved_keys['groq'][:6]}...)</span>", unsafe_allow_html=True)
+            api_key_groq = st.text_input("⚡ Groq API Key (초고속)", type="password", placeholder="gsk_...", key="groq_api_key_input")
+            if saved_keys.get("groq"): st.markdown(f"<span style='color:{C_SUCCESS}; font-size:12px; font-weight:600;'>✓ 적용됨 ({saved_keys['groq'][:6]}...)</span>", unsafe_allow_html=True)
         with col_gemini:
-            api_key_gemini = st.text_input("🧠 Gemini API Key (정밀/한글 엔진)", type="password", placeholder="AI Studio 키", key="gemini_api_key_input")
-            if saved_keys.get("gemini"): st.markdown(f"<span style='color:{C_SUCCESS}; font-size:13px; font-weight:600;'>✓ 현재 세션에 적용됨 ({saved_keys['gemini'][:6]}...)</span>", unsafe_allow_html=True)
+            api_key_gemini = st.text_input("🧠 Gemini API Key (정밀/한글)", type="password", placeholder="AI Studio 키", key="gemini_api_key_input")
+            if saved_keys.get("gemini"): st.markdown(f"<span style='color:{C_SUCCESS}; font-size:12px; font-weight:600;'>✓ 적용됨 ({saved_keys['gemini'][:6]}...)</span>", unsafe_allow_html=True)
+        with col_or:
+            api_key_or = st.text_input("🌐 OpenRouter Key (Claude/GPT/무료)", type="password", placeholder="sk-or-... (선택)", key="openrouter_api_key_input")
+            if saved_keys.get("openrouter"): st.markdown(f"<span style='color:{C_SUCCESS}; font-size:12px; font-weight:600;'>✓ 적용됨 ({saved_keys['openrouter'][:8]}...)</span>", unsafe_allow_html=True)
         with col_save:
             st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
             st.button("💾 Keys 적용", use_container_width=True, key="btn_save_keys", on_click=save_key_callback)
@@ -1323,12 +1753,17 @@ elif st.session_state.current_view == "AI":
             
         st.markdown(f"<hr style='margin: 15px 0; border: none; border-top: 1px solid {C_BORDER};'>", unsafe_allow_html=True)
         
-        col_engine_sel, col_model_sel = st.columns([4.4, 5.6])
+        col_engine_sel, col_model_sel = st.columns([4.6, 5.4])
         with col_engine_sel:
-            engine_choice = st.radio("🚀 메인 AI 엔진 선택 (서버 지연 시 자동 우회)", ["Groq (초고속/글로벌 팝 ⚡)", "Gemini (정밀/국내 가요 🧠)"], horizontal=True)
+            engine_choice = st.radio(
+                "🚀 메인 AI 엔진 선택 (오류·한도 초과 시 3중 자동 우회)",
+                ["Groq (초고속 ⚡)", "Gemini (정밀/한글 🧠)", "OpenRouter (Claude·GPT·무료 🌐)"],
+                horizontal=True,
+            )
         
         _live_groq_key = api_key_groq.strip() or saved_keys.get("groq", "")
         _live_gemini_key = api_key_gemini.strip() or saved_keys.get("gemini", "")
+        _live_or_key = api_key_or.strip() or saved_keys.get("openrouter", "")
         _force_ref = bool(st.session_state.pop("force_refresh_models", False))
 
         with col_model_sel:
@@ -1341,45 +1776,75 @@ elif st.session_state.current_view == "AI":
 
             groq_models, groq_live, groq_cnt, groq_sync = fetch_live_groq_models(_live_groq_key, force_refresh=_force_ref)
             gemini_models, gemini_live, gemini_cnt, gemini_sync = fetch_live_gemini_models(_live_gemini_key, force_refresh=_force_ref)
+            or_models, or_live, or_cnt, or_sync = fetch_live_openrouter_models(_live_or_key, force_refresh=_force_ref)
 
             with ms_c1:
                 if "Groq" in engine_choice:
                     selected_model_name = st.selectbox("🤖 Groq 사고/모델 버전 선택 (API 자동 연동)", list(groq_models.keys()), index=0, key="sel_groq_live_model")
                     selected_groq_model = groq_models[selected_model_name]
                     selected_gemini_model = next(iter(gemini_models.values()))
+                    selected_or_model = next(iter(or_models.values()))
                     if groq_live:
                         st.markdown(f"<span style='color:{C_SUCCESS}; font-size:12px; font-weight:600;'>✅ Groq API 실시간 연동 · 최신 모델 {groq_cnt}개 자동 반영 ({groq_sync})</span>", unsafe_allow_html=True)
                     else:
                         st.caption("ℹ️ Groq API Key를 적용하면 최신 사고/모델 목록이 자동 반영됩니다.")
-                else:
+                elif "Gemini" in engine_choice:
                     selected_model_name = st.selectbox("🤖 Gemini 사고/모델 버전 선택 (API 자동 연동)", list(gemini_models.keys()), index=0, key="sel_gemini_live_model")
                     selected_gemini_model = gemini_models[selected_model_name]
                     selected_groq_model = next(iter(groq_models.values()))
+                    selected_or_model = next(iter(or_models.values()))
                     if gemini_live:
                         st.markdown(f"<span style='color:{C_SUCCESS}; font-size:12px; font-weight:600;'>✅ Gemini API 실시간 연동 · 최신 모델 {gemini_cnt}개 자동 반영 ({gemini_sync})</span>", unsafe_allow_html=True)
                     else:
                         st.caption("ℹ️ Gemini API Key를 적용하면 최신 사고/모델 목록이 자동 반영됩니다.")
+                else:
+                    selected_model_name = st.selectbox("🤖 OpenRouter 모델 선택 (무료 :free + 최신 플래그십)", list(or_models.keys()), index=0, key="sel_or_live_model")
+                    selected_or_model = or_models[selected_model_name]
+                    selected_groq_model = next(iter(groq_models.values()))
+                    selected_gemini_model = next(iter(gemini_models.values()))
+                    if or_live:
+                        st.markdown(f"<span style='color:{C_SUCCESS}; font-size:12px; font-weight:600;'>✅ OpenRouter 실시간 연동 · 무료+최신 모델 {or_cnt}개 자동 반영 ({or_sync})</span>", unsafe_allow_html=True)
+                    else:
+                        st.caption("ℹ️ OpenRouter API Key (`sk-or-...`)를 입력하면 무료/Claude/GPT 최신 목록이 자동 반영됩니다.")
 
         ref_yt_link = st.text_input("🔗 YouTube 레퍼런스 영상 링크 (선택 사항)", placeholder="예: https://www.youtube.com/watch?v=...", key="gemini_ref_yt_input")
         curation_genres = ALL_DJ_GENRES
         
-        col_genre_select, col_count = st.columns([7.5, 2.5])
-        with col_genre_select: selected_genres = st.multiselect("선호 장르 선택 (선택 사항, 복수 선택 가능)", curation_genres, default=[], help="비워둘 경우 AI가 레퍼런스 및 요청 내용만으로 장르를 결정합니다.")
-        with col_count: track_count = st.selectbox("추천 곡 수", [5, 10, 15, 20, 25, 30], index=1)
+        col_genre_select, col_time_opt, col_count = st.columns([5.2, 2.6, 2.2])
+        with col_genre_select:
+            selected_genres = st.multiselect("선호 장르 선택 (선택 사항, 복수 선택 가능)", curation_genres, default=[], help="비워둘 경우 AI가 레퍼런스 및 요청 내용만으로 장르를 결정합니다.")
+        with col_time_opt:
+            target_time_opt = st.selectbox(
+                "⏱️ 목표 플레이 타임",
+                ["곡 수로 지정", "15분 (~5곡)", "30분 (~10곡)", "45분 (~15곡)", "1시간 (~20곡)", "1시간 30분 (~30곡)", "2시간 (~40곡)"],
+                index=0,
+                key="ai_target_playtime_sel",
+                help="시간을 고르면 DJ 믹싱 평균(곡당 약 3분) 기준으로 곡 수를 자동 설정합니다.",
+            )
+        with col_count:
+            track_count = st.selectbox("추천 곡 수", [5, 10, 15, 20, 25, 30, 40], index=1, disabled=(target_time_opt != "곡 수로 지정"))
 
-        user_prompt = st.text_area("어떤 분위기나 상황의 음악이 필요한가요?", placeholder="예: 70~80년대 정통 디스코 사운드, 브라스와 현악기 세션이 살아있는 신나는 곡 (bpm 100~115)", height=100, key="gemini_user_prompt_input")
+        must_include_raw = st.text_area(
+            "🎯 필수 포함 희망곡 (한 줄에 1곡 — 100% 무조건 포함)",
+            placeholder="예:\nFisher - Losing It\nPeggy Gou - (It Goes Like) Nanana\nHUGEL - Morenita",
+            height=90,
+            key="ai_must_include_tracks",
+            help="여기에 적은 곡들은 AI가 빠뜨리지 않도록 프롬프트 최우선 반영 + 생성 후 코드 검증으로 100% 포함을 보장합니다.",
+        )
+
+        user_prompt = st.text_area("어떤 분위기나 상황의 음악이 필요한가요?", placeholder="예: 70~80년대 정통 디스코 사운드, 브라스와 현악기 세션이 살아있는 신나는 곡 (bpm 100~115)", height=85, key="gemini_user_prompt_input")
 
         with st.container(border=True):
-            st.markdown(f"<div style='color:{C_ACCENT}; font-weight:800; font-size:14px; margin-bottom:6px;'>🔥 실시간 DJ 차트 인기곡 반영 (Beatport · DJcity · Soundeo 등)</div>", unsafe_allow_html=True)
-            ch_c1, ch_c2, ch_c3 = st.columns([5.5, 2.7, 1.8])
+            st.markdown(f"<div style='color:{C_ACCENT}; font-weight:800; font-size:14px; margin-bottom:6px;'>🔥 실시간 DJ 차트 인기곡 반영 (원클릭 ON/OFF)</div>", unsafe_allow_html=True)
+            ch_c1, ch_c2, ch_c3 = st.columns([5.8, 2.5, 1.7])
             with ch_c1:
-                selected_chart_sources = st.multiselect(
-                    "반영할 실시간 DJ 차트/풀 소스",
+                selected_chart_sources = st.pills(
+                    "반영할 실시간 DJ 차트/풀 소스 (6개 모두 원클릭 선택)",
                     AVAILABLE_CHART_SOURCES,
+                    selection_mode="multi",
                     default=["Beatport", "DJcity", "Soundeo"],
-                    key="ai_live_chart_sources",
-                    help="선택한 DJ 풀/차트의 최신 인기 트랙을 실시간 수집해 AI 플레이리스트 큐레이션에 반영합니다.",
-                )
+                    key="ai_live_chart_pills",
+                ) or []
             with ch_c2:
                 chart_mix_ratio = st.slider(
                     "차트 인기곡 반영 비율 (%)",
@@ -1417,14 +1882,28 @@ elif st.session_state.current_view == "AI":
         if st.button("🎵 AI 플레이리스트 생성", use_container_width=True, key="btn_gen_ai_playlist"):
             active_groq = api_key_groq.strip() or saved_keys.get("groq")
             active_gemini = api_key_gemini.strip() or saved_keys.get("gemini")
+            active_or = api_key_or.strip() or saved_keys.get("openrouter")
             
-            if not active_groq and not active_gemini:
-                st.warning("Groq 또는 Gemini API Key 중 하나는 반드시 입력해주세요.")
-            elif not user_prompt and not selected_genres and not ref_yt_link and not (selected_chart_sources and chart_mix_ratio > 0):
-                st.warning("레퍼런스 링크, 선호 장르, 분위기/상황 설명 또는 실시간 DJ 차트 소스 중 적어도 하나를 선택해주세요.")
+            if not active_groq and not active_gemini and not active_or:
+                st.warning("Groq, Gemini, OpenRouter API Key 중 하나는 반드시 입력해주세요.")
+            elif not user_prompt and not must_include_raw.strip() and not selected_genres and not ref_yt_link and not (selected_chart_sources and chart_mix_ratio > 0):
+                st.warning("필수 희망곡, 레퍼런스 링크, 선호 장르, 분위기/상황 설명 또는 실시간 DJ 차트 소스 중 적어도 하나를 입력해주세요.")
             else:
                 # 입력된 키를 현재 세션에 자동 반영
-                save_api_keys(active_gemini or "", active_groq or "")
+                save_api_keys(active_gemini or "", active_groq or "", active_or or "")
+
+                # Parse mandatory tracks & target playtime
+                _time_map = {"15분 (~5곡)": 15, "30분 (~10곡)": 30, "45분 (~15곡)": 45, "1시간 (~20곡)": 60, "1시간 30분 (~30곡)": 90, "2시간 (~40곡)": 120}
+                _sel_mins = _time_map.get(target_time_opt, 0)
+                must_tracks = parse_must_include_tracks(must_include_raw)
+                effective_count, effective_mins = resolve_target_track_count(track_count, _sel_mins, user_prompt)
+                if len(must_tracks) > effective_count:
+                    effective_count = len(must_tracks)
+                track_count = effective_count
+                if effective_mins > 0:
+                    st.info(f"⏱️ 목표 플레이 타임 **{effective_mins}분** 기준으로 약 **{track_count}곡** 구성을 자동 설정했습니다.")
+                if must_tracks:
+                    st.info(f"🎯 필수 포함 희망곡 **{len(must_tracks)}곡** 100% 반영 모드 활성화")
                 ref_info_context = ""
                 if ref_yt_link:
                     with st.spinner("🔗 YouTube 레퍼런스 영상 분석 중..."):
@@ -1459,14 +1938,15 @@ elif st.session_state.current_view == "AI":
                             if len(interleaved) >= 75:
                                 break
 
-                        target_chart_cnt = max(1, min(track_count, round(track_count * chart_mix_ratio / 100)))
+                        remaining_slots = max(0, track_count - len(must_tracks))
+                        target_chart_cnt = max(0, min(remaining_slots, round(remaining_slots * chart_mix_ratio / 100)))
                         pool_lines = "\n".join(f"  - [{it['source']}] {it['track']}" for it in interleaved)
                         src_badges = " · ".join(f"{k} {v}곡" for k, v in chart_counts.items() if v > 0)
                         st.info(f"🔥 실시간 DJ 차트 반영 완료: {src_badges} (목표 반영 비율 {chart_mix_ratio}% · 약 {target_chart_cnt}곡)")
                         live_chart_context = (
                             f"\n[실시간 DJ 차트 인기 트랙 풀 ({', '.join(selected_chart_sources)})]\n"
                             f"- 아래 트랙들은 지금 막 Beatport / DJcity / Soundeo 등에서 실시간으로 수집한 최신 인기곡입니다.\n"
-                            f"- 전체 {track_count}곡 중 약 {target_chart_cnt}곡({chart_mix_ratio}%)은 반드시 아래 실시간 차트 목록에서 요청된 장르·분위기·BPM에 가장 잘 어울리는 실제 인기 트랙을 우선 선택하여 반영하세요.\n"
+                            f"- 필수 포함 희망곡을 모두 넣은 뒤 남은 {remaining_slots}곡 중 약 {target_chart_cnt}곡은 아래 실시간 차트 목록에서 요청된 장르·분위기·BPM에 가장 잘 어울리는 실제 인기 트랙을 우선 선택하여 반영하세요.\n"
                             f"- 실시간 차트 목록에서 선택한 곡은 reason 맨 앞에 `[Beatport 인기]`, `[DJcity 인기]`, `[Soundeo 인기]`, `[Traxsource 인기]`처럼 출처 태그를 꼭 표시하세요.\n"
                             f"- 나머지 곡은 위 인기 트랙들과 DJ 믹싱 흐름이 자연스럽게 이어지는 검증된 트랙으로 채우세요.\n"
                             f"{pool_lines}"
@@ -1475,10 +1955,22 @@ elif st.session_state.current_view == "AI":
                 genre_instruction = f"- 지정 장르: {', '.join(selected_genres)}" if selected_genres else "- 장르: 요청 상황에 최적화된 장르"
                 if any("banger" in g.lower() for g in selected_genres):
                     genre_instruction += "\n- [Banger 스타일 지침]: 드롭 임팩트가 강렬하고 클럽·페스티벌 피크타임에 관객이 즉각 반응하는 고에너지 플로어 필러(Club Banger / Peak-Time Anthem) 위주로 선곡하세요."
+                if effective_mins > 0:
+                    genre_instruction += f"\n- 목표 플레이 타임: 약 {effective_mins}분 분량 (정확히 {track_count}곡 구성)"
+                must_instruction = ""
+                if must_tracks:
+                    _mlines = "\n".join(f"  * {m['raw']}" for m in must_tracks)
+                    must_instruction = (
+                        f"\n[최우선 절대 조건 — 필수 포함 희망곡 ({len(must_tracks)}곡, 단 1곡도 누락 금지!)]\n"
+                        f"- 아래 곡들은 사용자가 반드시 포함해달라고 지정한 곡입니다. 전체 {track_count}곡 안에 **전부 빠짐없이** 포함하고, 전체 DJ 셋 흐름에 자연스럽게 배치하세요.\n"
+                        f"- 필수 포함 희망곡의 reason 맨 앞에는 `[필수 희망곡]` 태그를 붙이세요.\n"
+                        f"{_mlines}"
+                    )
                 user_req_text = f"- 세부 분위기/조건: {user_prompt}" if user_prompt else ""
                 
                 prompt_text = f"""당신은 전 세계 클럽과 페스티벌 트렌드를 꿰뚫고 있는 한국인 프로 DJ이자 음악 큐레이터입니다.
-                다음 조건, 레퍼런스, 그리고 실시간 DJ 차트 트렌드를 바탕으로 정확히 {track_count}곡의 플레이리스트를 구성하세요.
+                다음 조건, 필수 포함 희망곡, 레퍼런스, 그리고 실시간 DJ 차트 트렌드를 바탕으로 정확히 {track_count}곡의 플레이리스트를 구성하세요.
+                {must_instruction}
                 [선곡 기준 및 조건]
                 {genre_instruction}
                 {ref_info_context}
@@ -1490,10 +1982,10 @@ elif st.session_state.current_view == "AI":
                 - 예시 reason: "[Beatport 인기] 묵직한 베이스라인과 그루비한 딥하우스 리듬으로 셋 초반 분위기를 매끄럽게 끌어올리는 트랙입니다."
                 [출력 형식 제약]
                 반드시 아래 JSON 규격으로만 응답해야 합니다. 마크다운이나 기타 텍스트는 일절 제외하세요.
-                {{ "playlistTitle": "테마를 관통하는 감성적인 플레이리스트 제목 (한국어 또는 영문+한국어)", "description": "선곡 테마 설명 (반드시 한국어 2~3문장)", "tracks": [ {{ "title": "원어 곡 제목", "artist": "원어 아티스트명", "reason": "해당 곡 선곡 이유 (반드시 한국어 1문장, 차트 출처 태그 포함)" }} ] }}"""
+                {{ "playlistTitle": "테마를 관통하는 감성적인 플레이리스트 제목 (한국어 또는 영문+한국어)", "description": "선곡 테마 설명 (반드시 한국어 2~3문장)", "tracks": [ {{ "title": "원어 곡 제목", "artist": "원어 아티스트명", "reason": "해당 곡 선곡 이유 (반드시 한국어 1문장, 출처/[필수 희망곡] 태그 포함)" }} ] }}"""
                 
-                primary_engine = "Groq" if "Groq" in engine_choice else "Gemini"
-                engine_queue = [primary_engine, "Gemini" if primary_engine == "Groq" else "Groq"]
+                primary_engine = "Groq" if "Groq" in engine_choice else ("Gemini" if "Gemini" in engine_choice else "OpenRouter")
+                engine_queue = [primary_engine] + [e for e in ("Groq", "Gemini", "OpenRouter") if e != primary_engine]
                 
                 success, last_error, executed_model = False, None, None
                 parsed_playlist = None
@@ -1501,8 +1993,12 @@ elif st.session_state.current_view == "AI":
                 for target_engine in engine_queue:
                     if target_engine == "Groq" and not active_groq: continue
                     if target_engine == "Gemini" and not active_gemini: continue
+                    if target_engine == "OpenRouter" and not active_or: continue
                     
-                    target_model_name = selected_groq_model if target_engine == "Groq" else selected_gemini_model
+                    target_model_name = (
+                        selected_groq_model if target_engine == "Groq"
+                        else (selected_gemini_model if target_engine == "Gemini" else selected_or_model)
+                    )
                     with st.spinner(f"[{target_engine} | {target_model_name}] 모델이 {track_count}곡을 선곡 중입니다..."):
                         try:
                             raw_output = ""
@@ -1522,6 +2018,31 @@ elif st.session_state.current_view == "AI":
                                     response_format={"type": "json_object"}
                                 )
                                 raw_output = completion.choices[0].message.content
+                            elif target_engine == "OpenRouter":
+                                or_resp = requests.post(
+                                    "https://openrouter.ai/api/v1/chat/completions",
+                                    headers={
+                                        "Authorization": f"Bearer {active_or}",
+                                        "Content-Type": "application/json",
+                                        "HTTP-Referer": "https://music-searcher.local",
+                                        "X-Title": "Music Searcher Pro DJ",
+                                    },
+                                    json={
+                                        "model": selected_or_model,
+                                        "messages": [
+                                            {
+                                                "role": "system",
+                                                "content": "당신은 한국인 프로 DJ 큐레이터입니다. 반드시 순수 JSON으로만 응답하고, title과 artist는 원어 그대로 유지하며 description과 모든 트랙의 reason은 반드시 자연스러운 한국어로만 작성하세요.",
+                                            },
+                                            {"role": "user", "content": prompt_text},
+                                        ],
+                                        "temperature": 0.7,
+                                    },
+                                    timeout=60,
+                                )
+                                if or_resp.status_code != 200:
+                                    raise RuntimeError(f"OpenRouter HTTP {or_resp.status_code}: {or_resp.text[:220]}")
+                                raw_output = or_resp.json()["choices"][0]["message"]["content"]
                             else:
                                 try:
                                     from google import genai
@@ -1541,6 +2062,10 @@ elif st.session_state.current_view == "AI":
                             if clean_text.endswith("```"): clean_text = clean_text[:-3]
                             
                             parsed_playlist = json.loads(clean_text.strip())
+                            if must_tracks and isinstance(parsed_playlist, dict):
+                                parsed_playlist["tracks"] = enforce_must_include_tracks(
+                                    parsed_playlist.get("tracks", []), must_tracks, track_count
+                                )
                             success, executed_model = True, f"{target_engine} ({target_model_name})"
                             break
                             
@@ -1656,6 +2181,13 @@ elif st.session_state.current_view == "AI":
                 with bd_c2:
                     if st.button("📂 저장 폴더 열기", use_container_width=True, key="btn_open_batch_dir_curr"):
                         open_local_folder(st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR))
+
+                _curr_mix_entries = (
+                    [{"name": t["name"], "bpm": t.get("bpm")} for t in st.session_state.ai_mix_sequence]
+                    if st.session_state.get("ai_mix_sequence")
+                    else [{"name": f"{trk.get('artist', '')} - {trk.get('title', '')}"} for trk in tracks]
+                )
+                _render_mixset_builder_panel(pl.get("playlistTitle", "AI_Playlist"), _curr_mix_entries, "curr_ai", is_local_files=False)
             
             if st.session_state.get('analysis_msg'):
                 if "⚠️" in st.session_state.analysis_msg: st.warning(st.session_state.analysis_msg)
@@ -1882,6 +2414,12 @@ elif st.session_state.current_view == "AI":
                                 st.success(f"✅ {len(_h_ok)}/{len(_h_batch_order)}곡 저장 완료! 폴더: `{_h_out}`")
                                 if _h_fail:
                                     st.warning("건너뛴 곡:\n- " + "\n- ".join(_h_fail[:10]))
+                            _h_mix_entries = (
+                                [{"name": t["name"], "bpm": t.get("bpm")} for t in h_item["mix_sequence"]]
+                                if h_item.get("mix_sequence")
+                                else [{"name": f"{trk.get('artist', '')} - {trk.get('title', '')}"} for trk in h_tracks]
+                            )
+                            _render_mixset_builder_panel(h_title, _h_mix_entries, f"hist_{h_idx}", is_local_files=False)
 
                     if h_item.get('mix_sequence'):
                         st.markdown(f"<p style='color:{C_SUCCESS}; font-weight:700; margin-top:12px;'>🎛 하모닉 믹스 정렬 결과</p>", unsafe_allow_html=True)
@@ -2077,7 +2615,10 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
 
         if st.session_state.current_view == "Search":
             if IS_DESKTOP:
-                sc_form_col, sc_clip_col = st.columns([7.4, 2.6] if not split_mode else [6.4, 3.6])
+                sc_form_col, sc_clip_col = st.columns(
+                    [7.4, 2.6] if not split_mode else [6.4, 3.6],
+                    vertical_alignment="center",
+                )
             else:
                 sc_form_col = st.container()
                 sc_clip_col = None
@@ -2089,7 +2630,6 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
 
             if sc_clip_col is not None:
                 with sc_clip_col:
-                    st.markdown("<div style='height:4px;'></div>", unsafe_allow_html=True)
                     if st.button("📋 클립보드 바로 검색", type="primary", use_container_width=True, key="btn_clipboard_search", help="Soundeo 등에서 복사(Ctrl+C)한 곡 제목을 자동으로 정리해 즉시 검색합니다. (Soundeo 재생 유지)"):
                         clip_q = read_clipboard_track_query()
                         if clip_q:
@@ -2232,7 +2772,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     dl_key = f"{st.session_state.current_view}_{i}_{video.get('id', uuid.uuid4().hex[:6])}"
                     duration = video.get('duration')
                     time_str = f"{int(duration) // 60}:{int(duration) % 60:02d}" if duration else "미상"
-                    size_str = f"{(duration * 320 * 1000 / 8) / (1024 * 1024):.1f} MB" if duration else "- MB"
+                    size_str = _estimate_size_mb(duration, st.session_state.active_format)
                     platform = video.get('platform', 'Unknown')
                     
                     sc_icon = f'<svg height="15" width="24" viewBox="0 0 24 24" style="fill: {C_WARN}; vertical-align: middle; margin-right: 6px;"><path d="M19.36 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.64-4.96z"/></svg>'
@@ -2255,7 +2795,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                         with col_meta:
                             m1, m2, m3 = st.columns(3)
                             with m1: st.markdown(f"<div class='meta-pill'>{size_str}</div>", unsafe_allow_html=True)
-                            with m2: st.markdown(f"<div class='meta-pill'>{'Lossless' if st.session_state.active_format == 'FLAC' else '320 kbps'}</div>", unsafe_allow_html=True)
+                            with m2: st.markdown(f"<div class='meta-pill'>{_format_quality_label(st.session_state.active_format)}</div>", unsafe_allow_html=True)
                             with m3: st.markdown(f"<div class='meta-pill'>{time_str}</div>", unsafe_allow_html=True)
                         with col_actions:
                             b1, b2, b3 = st.columns(3)
@@ -2301,7 +2841,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     if st.session_state.get(f"_trig_main_dl_{dl_key}"):
                         st.session_state[f"_trig_main_dl_{dl_key}"] = False
                         active_f = st.session_state.active_format
-                        target_codec = 'flac' if active_f == 'FLAC' else 'mp3'
+                        target_codec = _format_to_codec(active_f)
                         if i not in st.session_state.download_queue: st.session_state.download_queue.append(i)
                         dl_prog = main_prog_slot.progress(0.0, text="⏳ 오디오 추출 준비 중...")
                         try:
@@ -2325,7 +2865,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                                     st.session_state.ready_downloads[dl_key] = {
                                         "bytes": file_bytes_data,
                                         "filename": f"{clean_t}.{target_codec}",
-                                        "mime": "audio/flac" if target_codec == "flac" else "audio/mpeg"
+                                        "mime": _codec_to_mime(target_codec)
                                     }
                                     try: os.remove(final_file_path)
                                     except: pass
@@ -2365,18 +2905,111 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                                 st.rerun(scope="fragment")
 
     if is_split:
+        _SOUNDEO_GENRES = [
+            ("", "🎛️ 전체 장르 (All Genres)"),
+            ("95", "140 / Deep Dubstep / Grime"),
+            ("102", "African"),
+            ("89", "Afro House"),
+            ("98", "Amapiano"),
+            ("100", "Ambient / Experimental"),
+            ("85", "Bass / Club"),
+            ("91", "Bass House"),
+            ("79", "Big Room"),
+            ("101", "Brazilian Funk"),
+            ("9", "Breaks / Breakbeat / UK Bass"),
+            ("103", "Caribbean"),
+            ("104", "Country"),
+            ("39", "Dance / Pop"),
+            ("12", "Deep House"),
+            ("16", "DJ Tools"),
+            ("63", "Downtempo"),
+            ("1", "Drum & Bass"),
+            ("18", "Dubstep"),
+            ("94", "Electro (Classic / Detroit / Modern)"),
+            ("17", "Electro House"),
+            ("3", "Electronica"),
+            ("40", "Funk / Soul / Disco"),
+            ("81", "Funky House"),
+            ("65", "Future House"),
+            ("49", "Glitch Hop"),
+            ("8", "Hard Dance / Hardcore"),
+            ("2", "Hard Techno"),
+            ("105", "Hip-Hop"),
+            ("5", "House"),
+            ("37", "Indie Dance"),
+            ("112", "Indie Tech"),
+            ("97", "Jackin House"),
+            ("106", "Latin"),
+            ("111", "Latin Electronic"),
+            ("80", "Leftfield House & Techno"),
+            ("90", "Melodic House & Techno"),
+            ("14", "Minimal / Deep Tech"),
+            ("50", "Nu Disco / Disco"),
+            ("93", "Organic House"),
+            ("107", "Pop"),
+            ("15", "Progressive House"),
+            ("13", "Psy-Trance"),
+            ("108", "R&B"),
+            ("41", "Reggae / Dancehall / Dub"),
+            ("109", "Rock"),
+            ("11", "Tech House"),
+            ("6", "Techno (Peak Time / Driving)"),
+            ("92", "Techno (Raw / Deep / Hypnotic)"),
+            ("7", "Trance"),
+            ("99", "Trance (Raw / Deep / Hypnotic)"),
+            ("87", "Trap / Future Bass"),
+            ("38", "Trap / Wave"),
+            ("86", "UK Garage / Bassline"),
+        ]
+        _sd_id_to_lbl = {gid: lbl for gid, lbl in _SOUNDEO_GENRES}
+        _sd_lbl_to_id = {lbl: gid for gid, lbl in _SOUNDEO_GENRES}
+        _sd_labels = [lbl for _, lbl in _SOUNDEO_GENRES]
+
+        _cur_sd_url = st.session_state.get("soundeo_url", "https://soundeo.com/")
+        _parsed_sd = urllib.parse.urlparse(_cur_sd_url)
+        _qs_sd = urllib.parse.parse_qs(_parsed_sd.query)
+        _cur_is_tracks = "/list/tracks" in _parsed_sd.path
+        _cur_is_avail = _cur_is_tracks and (_qs_sd.get("availableFilter", ["0"])[0] == "1")
+        _cur_gid = _qs_sd.get("genreFilter", [""])[0] if _cur_is_tracks else ""
+        _cur_genre_lbl = _sd_id_to_lbl.get(_cur_gid, _sd_labels[0])
+
+        def _build_soundeo_tracks_url(avail_only: bool, genre_id: str) -> str:
+            av = "1" if avail_only else "0"
+            if genre_id:
+                return f"https://soundeo.com/list/tracks?availableFilter={av}&genreFilter={genre_id}"
+            return f"https://soundeo.com/list/tracks?availableFilter={av}"
+
+        def _on_soundeo_genre_change():
+            picked_lbl = st.session_state.get("sd_genre_picker", _sd_labels[0])
+            picked_gid = _sd_lbl_to_id.get(picked_lbl, "")
+            new_u = _build_soundeo_tracks_url(_cur_is_avail, picked_gid)
+            st.session_state.soundeo_url = new_u
+            st.session_state._sd_genre_synced_url = new_u
+
         split_left, split_right = st.columns([6.1, 3.9], gap="medium")
         with split_left:
             st.markdown("<div class='bp-sec-head' style='margin-top:0; margin-bottom:8px;'><span>SOUNDEO / WEB</span> LIVE DIGGING BROWSER · 무중단 재생</div>", unsafe_allow_html=True)
-            sd_b1, sd_b2, sd_b3, sd_b4, sd_b5 = st.columns([1.0, 1.15, 1.25, 1.55, 1.35])
+            sd_b1, sd_b2, sd_b3, sd_b4, sd_b5 = st.columns([0.95, 1.25, 1.2, 1.45, 1.35])
             if sd_b1.button("🏠 Home", key="sd_go_home", use_container_width=True):
                 st.session_state.soundeo_url = "https://soundeo.com/"
                 st.rerun()
-            if sd_b2.button("🔥 Tracks", key="sd_go_top", use_container_width=True):
-                st.session_state.soundeo_url = "https://soundeo.com/list/tracks"
+            if sd_b2.button(
+                "✅ Available",
+                type="primary" if _cur_is_avail else "secondary",
+                key="sd_go_avail",
+                use_container_width=True,
+                help="현재 선택한 장르에서 다운로드 가능한(Available) 트랙만 봅니다",
+            ):
+                st.session_state.soundeo_url = _build_soundeo_tracks_url(True, _cur_gid)
                 st.rerun()
-            if sd_b3.button("🆕 Releases", key="sd_go_rel", use_container_width=True):
-                st.session_state.soundeo_url = "https://soundeo.com/list/releases"
+            if sd_b3.button(
+                "🔥 All Tracks",
+                type="primary" if (_cur_is_tracks and not _cur_is_avail) else "secondary",
+                key="sd_go_top",
+                use_container_width=True,
+                help="현재 선택한 장르의 전체 트랙 리스트를 봅니다",
+            ):
+                st.session_state.soundeo_url = _build_soundeo_tracks_url(False, _cur_gid)
                 st.rerun()
             if sd_b4.button("📋 URL 붙여넣기", key="sd_paste_url", use_container_width=True, help="복사한 크롬 북마크/사이트 주소를 바로 엽니다"):
                 _pasted_u = normalize_browser_url(read_clipboard_raw())
@@ -2385,15 +3018,28 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     st.rerun()
                 else:
                     st.toast("클립보드에 웹 주소(URL)가 없습니다.")
-            if sd_b5.button("🪟 크롬 50:50", key="sd_pop_dual", use_container_width=True, help="현재 주소를 주소창·북마크바가 있는 실제 크롬 좌우 50:50 창으로 엽니다"):
+            if sd_b5.button("🪟 크롬 50:50", key="sd_pop_dual", use_container_width=True, help="Soundeo 로그인·정식 다운로드가 필요할 때 실제 크롬 좌우 50:50 창으로 엽니다"):
                 launch_side_by_side_soundeo(st.session_state.soundeo_url)
                 st.session_state.soundeo_split = False
                 st.rerun()
 
-            u_bar1, u_bar2 = st.columns([8.2, 1.8])
+            if st.session_state.get("_sd_genre_synced_url") != st.session_state.soundeo_url:
+                st.session_state.sd_genre_picker = _cur_genre_lbl
+                st.session_state._sd_genre_synced_url = st.session_state.soundeo_url
             if st.session_state.get("_inline_url_synced") != st.session_state.soundeo_url:
                 st.session_state.sd_inline_url_bar = st.session_state.soundeo_url
                 st.session_state._inline_url_synced = st.session_state.soundeo_url
+
+            g_col, u_bar1, u_bar2 = st.columns([3.5, 5.1, 1.4], vertical_alignment="center")
+            with g_col:
+                st.selectbox(
+                    "Soundeo 장르",
+                    options=_sd_labels,
+                    label_visibility="collapsed",
+                    key="sd_genre_picker",
+                    on_change=_on_soundeo_genre_change,
+                    help="Soundeo 공식 53개 장르 중 원하는 장르를 선택하면 해당 장르 트랙 리스트로 바로 이동합니다.",
+                )
             with u_bar1:
                 _typed_url = st.text_input(
                     "URL",
@@ -2408,7 +3054,14 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                         st.session_state.soundeo_url = _norm_t
                         st.rerun()
 
-            st.components.v1.iframe(st.session_state.soundeo_url, height=840, scrolling=True)
+            st.markdown(
+                f"<div style='font-size:12px; color:{C_TEXT_MUTED}; margin:-4px 0 6px 2px;'>"
+                f"💡 <b>Soundeo 로그인·정식 다운로드</b>는 <b>[🪟 크롬 50:50]</b> 버튼을 사용하세요 "
+                f"(앱 내부 분할 화면은 크롬 보안 정책상 로그인 쿠키가 차단됩니다).</div>",
+                unsafe_allow_html=True,
+            )
+
+            st.components.v1.iframe(st.session_state.soundeo_url, height=820, scrolling=True)
         with split_right:
             _render_search_right_pane(True)
     else:

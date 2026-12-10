@@ -4,7 +4,7 @@
 
 !define APP_NAME "Music Searcher"
 !define APP_EXE "MusicSearcher.exe"
-!define APP_VERSION "2.7.0"
+!define APP_VERSION "2.9.2"
 !define APP_PUBLISHER "Jovad-T"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicSearcher"
 

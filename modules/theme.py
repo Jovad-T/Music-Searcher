@@ -374,6 +374,12 @@ def inject_beatport_theme(p):
         box-shadow: 0 0 14px {p['ACCENT']}45 !important;
         color: {p['ACCENT_TEXT']} !important;
     }}
+    .st-key-btn_clipboard_search button {{
+        min-height: 50px !important;
+        height: 50px !important;
+        padding-top: 0 !important;
+        padding-bottom: 0 !important;
+    }}
 
     .stButton button[kind="secondary"],
     .stDownloadButton button,

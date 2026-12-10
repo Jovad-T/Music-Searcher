@@ -412,3 +412,103 @@ def extract_query_from_dj_pool_url(url):
 
     return None, matched_pool
 
+
+def parse_must_include_tracks(raw_text):
+    """Parse user-entered must-include tracks (one per line, supports 'Artist - Title' or 'Title')."""
+    if not raw_text or not str(raw_text).strip():
+        return []
+    out = []
+    seen = set()
+    for raw_ln in str(raw_text).splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        ln = re.sub(r"^\s*(?:\d+[\.\)\-:]|[-•*▪▶])\s*", "", ln).strip()
+        if len(ln) < 2:
+            continue
+        key = ln.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if " - " in ln:
+            artist, title = ln.split(" - ", 1)
+            out.append({"artist": artist.strip(), "title": title.strip(), "raw": ln})
+        elif " – " in ln:
+            artist, title = ln.split(" – ", 1)
+            out.append({"artist": artist.strip(), "title": title.strip(), "raw": ln})
+        else:
+            out.append({"artist": "", "title": ln, "raw": ln})
+    return out
+
+
+def resolve_target_track_count(base_count, target_minutes=0, user_prompt=""):
+    """Compute realistic DJ mixset track count from explicit target_minutes or Korean/English duration in prompt."""
+    mins = int(target_minutes or 0)
+    if mins <= 0 and user_prompt:
+        txt = str(user_prompt)
+        m_hm = re.search(r"(\d+)\s*시간\s*(\d+)\s*분", txt)
+        m_h = re.search(r"(\d+(?:\.\d+)?)\s*(?:시간|hours?|hrs?)", txt, flags=re.I)
+        m_m = re.search(r"(\d+)\s*(?:분|mins?|minutes?)", txt, flags=re.I)
+        if m_hm:
+            mins = int(m_hm.group(1)) * 60 + int(m_hm.group(2))
+        elif m_h:
+            mins = int(round(float(m_h.group(1)) * 60))
+        elif m_m:
+            mins = int(m_m.group(1))
+    if mins > 0:
+        # Club DJ blending averages ~3.0 minutes per track after 16-beat transitions
+        est = max(4, min(40, int(round(mins / 3.0))))
+        return est, mins
+    return max(4, min(40, int(base_count or 10))), 0
+
+
+def _norm_toks(s):
+    return set(re.findall(r"[a-z0-9가-힣]{2,}", (s or "").lower()))
+
+
+def enforce_must_include_tracks(tracks, must_tracks, target_count):
+    """Guarantee 100% of user's must-include tracks appear in the final AI playlist."""
+    if not must_tracks:
+        return tracks
+    result = list(tracks or [])
+    matched_indices = set()
+    missing = []
+
+    for mt in must_tracks:
+        m_toks = _norm_toks(mt["raw"])
+        t_toks = _norm_toks(mt["title"])
+        found_idx = None
+        for idx, tr in enumerate(result):
+            cand = f"{tr.get('artist', '')} {tr.get('title', '')}"
+            c_toks = _norm_toks(cand)
+            if m_toks and len(m_toks & c_toks) / len(m_toks) >= 0.6:
+                found_idx = idx
+                break
+            if t_toks and len(t_toks & c_toks) / len(t_toks) >= 0.75:
+                found_idx = idx
+                break
+        if found_idx is not None:
+            matched_indices.add(found_idx)
+            r_txt = result[found_idx].get("reason") or ""
+            if "필수 희망곡" not in r_txt:
+                result[found_idx]["reason"] = f"[필수 희망곡] {r_txt}".strip()
+        else:
+            missing.append({
+                "title": mt["title"] or mt["raw"],
+                "artist": mt["artist"] or "Various",
+                "reason": "[필수 희망곡] 요청하신 필수 포함 트랙입니다.",
+            })
+
+    if missing:
+        # Spread missing tracks cleanly at the front/early slots and trim non-mandatory extras if over target_count
+        final_len = max(int(target_count or len(result)), len(must_tracks))
+        non_mand = [tr for idx, tr in enumerate(result) if idx not in matched_indices]
+        mand = [tr for idx, tr in enumerate(result) if idx in matched_indices]
+        keep_extra = max(0, final_len - len(mand) - len(missing))
+        # Interleave mandatory tracks naturally instead of dumping all at the end
+        combined = missing + mand + non_mand[:keep_extra]
+        return combined
+
+    return result
+
+

@@ -97,7 +97,7 @@
     .btn-danger { background: rgba(255,77,109,0.14); border-color: rgba(255,77,109,0.45); color: #FF8AA0; }
     .btn:disabled { opacity: 0.5; pointer-events: none; }
 
-    .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .seg { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
     .seg button {
       background: var(--bg2); color: var(--sub); border: 1px solid var(--border);
       border-radius: 10px; padding: 10px; font-weight: 800; font-size: 13px; cursor: pointer;
@@ -232,8 +232,9 @@
       <div class="card">
         <div class="sec-head"><span>AI ENGINE</span> <span>실시간 모델 자동 연동</span></div>
         <div class="seg" style="margin-bottom:10px;">
-          <button id="engGroq" class="active" onclick="setEngine('Groq')">⚡ Groq (초고속)</button>
-          <button id="engGemini" onclick="setEngine('Gemini')">🧠 Gemini (정밀)</button>
+          <button id="engGroq" class="active" onclick="setEngine('Groq')">⚡ Groq</button>
+          <button id="engGemini" onclick="setEngine('Gemini')">🧠 Gemini</button>
+          <button id="engOpenRouter" onclick="setEngine('OpenRouter')">🌐 OpenRouter</button>
         </div>
         <div class="row">
           <select id="modelSelect" style="flex:4;"></select>
@@ -258,11 +259,25 @@
         </div>
         <div id="chartPreviewBox" style="display:none; margin-top:10px;" class="guide-box"></div>
 
-        <label class="fld">🎚 추천 곡 수</label>
+        <label class="fld">⏱️ 목표 플레이 타임 또는 곡 수</label>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="targetMinutesSel" onchange="onTimeModeChange()">
+            <option value="0">곡 수로 직접 지정</option>
+            <option value="15">15분 (~5곡)</option>
+            <option value="30">30분 (~10곡)</option>
+            <option value="45">45분 (~15곡)</option>
+            <option value="60">1시간 (~20곡)</option>
+            <option value="90">1시간 30분 (~30곡)</option>
+            <option value="120">2시간 (~40곡)</option>
+          </select>
+        </div>
         <div id="countChips" class="chip-wrap"></div>
 
-        <label class="fld">💬 분위기 · BPM · 필수 희망곡</label>
-        <textarea id="promptInput" placeholder="예: 피크타임 하우스 뱅어 셋 (BPM 124~128), Fisher - Losing It 꼭 포함해줘"></textarea>
+        <label class="fld">🎯 필수 포함 희망곡 (한 줄에 1곡 — 100% 무조건 포함)</label>
+        <textarea id="mustIncludeInput" style="min-height:68px;" placeholder="예:&#10;Fisher - Losing It&#10;Peggy Gou - Nanana"></textarea>
+
+        <label class="fld">💬 분위기 · BPM · 상황 설명</label>
+        <textarea id="promptInput" placeholder="예: 피크타임 하우스 뱅어 셋 (BPM 124~128), 에너지 점점 올라가게"></textarea>
 
         <button id="btnGenerate" class="btn btn-primary" style="margin-top:12px;" onclick="generatePlaylist()">
           🎵 AI 플레이리스트 생성
@@ -316,7 +331,7 @@
 
       <div id="acadPlayerCard" class="card" style="display:none;">
         <div class="sec-head"><span>NOW WATCHING</span> <span>⚙️ 0.5x/0.75x 배속 연습</span></div>
-        <div class="yt-frame-wrap"><iframe id="acadIframe" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen" allowfullscreen></iframe></div>
+        <div class="yt-frame-wrap"><iframe id="acadIframe" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></div>
         <div id="acadNowTitle" style="font-size:14.5px; font-weight:800; margin-bottom:6px;"></div>
         <div class="row">
           <button class="btn btn-sm btn-primary" id="btnSaveActiveVid" onclick="toggleSaveActiveVid()">⭐ 연습 보관함 저장</button>
@@ -362,6 +377,8 @@
         <input type="password" id="setGroqKey" placeholder="gsk_..." />
         <label class="fld">🧠 Gemini API Key (정밀/한글 엔진)</label>
         <input type="password" id="setGeminiKey" placeholder="AIza..." />
+        <label class="fld">🌐 OpenRouter API Key (선택 · Claude/GPT/무료)</label>
+        <input type="password" id="setOpenRouterKey" placeholder="sk-or-..." />
         <button class="btn btn-primary" style="margin-top:12px;" onclick="saveSettings()">💾 API Key 저장 &amp; 최신 모델 갱신</button>
       </div>
 
@@ -420,6 +437,7 @@
       return {
         groq: (localStorage.getItem("ms_groq_key") || "").trim(),
         gemini: (localStorage.getItem("ms_gemini_key") || "").trim(),
+        openrouter: (localStorage.getItem("ms_openrouter_key") || "").trim(),
       };
     }
 
@@ -436,6 +454,7 @@
       STATE.engine = eng;
       document.getElementById("engGroq").classList.toggle("active", eng === "Groq");
       document.getElementById("engGemini").classList.toggle("active", eng === "Gemini");
+      document.getElementById("engOpenRouter").classList.toggle("active", eng === "OpenRouter");
       renderModelSelect();
     }
 
@@ -446,7 +465,7 @@
         const res = await fetch("/api/models", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ groq_key: keys.groq, gemini_key: keys.gemini, force }),
+          body: JSON.stringify({ groq_key: keys.groq, gemini_key: keys.gemini, openrouter_key: keys.openrouter, force }),
         });
         const data = await res.json();
         STATE.models = data;
@@ -458,7 +477,7 @@
     }
 
     function renderModelSelect() {
-      const info = STATE.engine === "Groq" ? STATE.models.groq : STATE.models.gemini;
+      const info = STATE.engine === "Groq" ? STATE.models.groq : (STATE.engine === "Gemini" ? STATE.models.gemini : STATE.models.openrouter);
       const sel = document.getElementById("modelSelect");
       const list = (info && info.models) || [];
       sel.innerHTML = list.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
@@ -506,9 +525,14 @@
       renderChartChips();
     }
 
+    function onTimeModeChange() {
+      const mins = Number(document.getElementById("targetMinutesSel").value || 0);
+      document.getElementById("countChips").style.opacity = mins > 0 ? "0.45" : "1";
+    }
+
     function renderCountChips() {
       document.getElementById("countChips").innerHTML = [5, 10, 15, 20, 25, 30].map(n =>
-        `<button class="chip ${STATE.trackCount===n?'active':''}" onclick="STATE.trackCount=${n};renderCountChips();">${n}곡</button>`
+        `<button class="chip ${STATE.trackCount===n?'active':''}" onclick="document.getElementById('targetMinutesSel').value='0';onTimeModeChange();STATE.trackCount=${n};renderCountChips();">${n}곡</button>`
       ).join("");
     }
 
@@ -534,7 +558,7 @@
 
     async function generatePlaylist() {
       const keys = getKeys();
-      if (!keys.groq && !keys.gemini) {
+      if (!keys.groq && !keys.gemini && !keys.openrouter) {
         toast("먼저 [⚙️ 설정]에서 API Key를 입력하세요!");
         return switchTab("settings");
       }
@@ -548,12 +572,15 @@
           body: JSON.stringify({
             groq_key: keys.groq,
             gemini_key: keys.gemini,
+            openrouter_key: keys.openrouter,
             engine: STATE.engine,
             model: document.getElementById("modelSelect").value,
             genres: [...STATE.selectedGenres],
             chart_sources: [...STATE.selectedCharts],
             chart_ratio: Number(document.getElementById("chartRatio").value),
             count: STATE.trackCount,
+            target_minutes: Number(document.getElementById("targetMinutesSel").value || 0),
+            must_include: document.getElementById("mustIncludeInput").value,
             prompt: document.getElementById("promptInput").value,
           }),
         });
@@ -741,7 +768,7 @@
 
     async function generateAcadGuide() {
       const keys = getKeys();
-      if (!keys.groq && !keys.gemini) {
+      if (!keys.groq && !keys.gemini && !keys.openrouter) {
         toast("먼저 [⚙️ 설정]에서 API Key를 입력하세요!");
         return switchTab("settings");
       }
@@ -758,6 +785,7 @@
             gear: document.getElementById("acadGear").value,
             groq_key: keys.groq,
             gemini_key: keys.gemini,
+            openrouter_key: keys.openrouter,
           }),
         });
         const d = await res.json();
@@ -855,8 +883,10 @@
     function saveSettings() {
       const g = document.getElementById("setGroqKey").value.trim();
       const m = document.getElementById("setGeminiKey").value.trim();
+      const o = document.getElementById("setOpenRouterKey").value.trim();
       localStorage.setItem("ms_groq_key", g);
       localStorage.setItem("ms_gemini_key", m);
+      localStorage.setItem("ms_openrouter_key", o);
       loadModels(true);
       toast("API Key 저장 및 모델 갱신 완료!");
     }
@@ -865,6 +895,7 @@
       const keys = getKeys();
       document.getElementById("setGroqKey").value = keys.groq;
       document.getElementById("setGeminiKey").value = keys.gemini;
+      document.getElementById("setOpenRouterKey").value = keys.openrouter;
       try {
         const res = await fetch("/api/config");
         STATE.config = await res.json();

@@ -41,8 +41,8 @@ def render_clips_view(p):
     c_src1, c_src2 = st.columns([1.1, 1.1])
     with c_src1:
         uploaded_set = st.file_uploader(
-            "🎧 DJ 믹스셋 파일 업로드 (MP3 / WAV / FLAC / M4A / MP4 / MOV)",
-            type=["mp3", "wav", "flac", "m4a", "mp4", "mov", "mkv", "webm"],
+            "🎧 DJ 믹스셋 파일 업로드 (MP3 / WAV / FLAC / AIFF / M4A / MP4 / MOV)",
+            type=["mp3", "wav", "flac", "aiff", "aif", "m4a", "mp4", "mov", "mkv", "webm"],
             key="clips_file_uploader",
         )
     with c_src2:

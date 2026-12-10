@@ -13,8 +13,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Music Searcher")]
 [assembly: AssemblyProduct("Music Searcher")]
-[assembly: AssemblyVersion("2.7.0.0")]
-[assembly: AssemblyFileVersion("2.7.0.0")]
+[assembly: AssemblyVersion("2.9.2.0")]
+[assembly: AssemblyFileVersion("2.9.2.0")]
 
 namespace MusicSearcherLauncher
 {
@@ -282,8 +282,8 @@ namespace MusicSearcherLauncher
 
             int port = FindAvailablePort(8501);
             EnsureStreamlitCredentials();
-            string appUrl = "http://127.0.0.1:" + port;
-            string healthUrl = appUrl + "/_stcore/health";
+            string appUrl = "http://localhost:" + port;
+            string healthUrl = "http://127.0.0.1:" + port + "/_stcore/health";
 
             SplashForm splash = null;
             var splashReady = new ManualResetEventSlim(false);
@@ -484,7 +484,7 @@ namespace MusicSearcherLauncher
             {
                 FileName = pythonExe,
                 Arguments = string.Format(
-                    "-m streamlit run \"{0}\" --server.port {1} --server.address 127.0.0.1 --server.headless true --server.fileWatcherType none --server.maxUploadSize 1024 --server.websocketPingInterval 25 --server.disconnectedSessionTTL 3600 --browser.gatherUsageStats false --global.developmentMode false",
+                    "-m streamlit run \"{0}\" --server.port {1} --server.address localhost --server.headless true --server.fileWatcherType none --server.maxUploadSize 1024 --server.websocketPingInterval 25 --server.disconnectedSessionTTL 3600 --browser.gatherUsageStats false --global.developmentMode false",
                     appPy, port),
                 WorkingDirectory = baseDir,
                 UseShellExecute = false,
@@ -725,7 +725,8 @@ namespace MusicSearcherLauncher
         {
             IntPtr found = IntPtr.Zero;
             uint myPid = (uint)Process.GetCurrentProcess().Id;
-            string portHint = port > 0 ? ("127.0.0.1:" + port) : "";
+            string portHint1 = port > 0 ? ("localhost:" + port) : "";
+            string portHint2 = port > 0 ? ("127.0.0.1:" + port) : "";
 
             NativeMethods.EnumWindows((hWnd, lParam) =>
             {
@@ -738,7 +739,8 @@ namespace MusicSearcherLauncher
                 NativeMethods.GetWindowText(hWnd, sb, sb.Capacity);
                 string title = sb.ToString();
                 if (title.IndexOf("Music Searcher", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                    (!string.IsNullOrEmpty(portHint) && title.IndexOf(portHint, StringComparison.OrdinalIgnoreCase) >= 0))
+                    (!string.IsNullOrEmpty(portHint1) && title.IndexOf(portHint1, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                    (!string.IsNullOrEmpty(portHint2) && title.IndexOf(portHint2, StringComparison.OrdinalIgnoreCase) >= 0))
                 {
                     found = hWnd;
                     return false;
