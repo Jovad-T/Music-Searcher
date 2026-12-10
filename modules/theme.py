@@ -449,12 +449,23 @@ def inject_beatport_theme(p):
         font-weight: 700 !important;
         letter-spacing: 0.02em !important;
     }}
+    div[data-testid="stTextArea"] div[data-baseweb="textarea"],
+    div[data-testid="stTextArea"] div[data-baseweb="base-input"] {{
+        height: auto !important;
+        overflow: visible !important;
+    }}
     .stTextArea textarea {{
         background-color: {p['BG_CARD']} !important;
         color: {p['TEXT_MAIN']} !important;
         border: 1px solid {p['BORDER']} !important;
         border-radius: 6px !important;
         font-size: 14px !important;
+        line-height: 1.5 !important;
+        field-sizing: content !important;
+        height: auto !important;
+        min-height: 85px !important;
+        overflow-y: hidden !important;
+        resize: none !important;
     }}
     .stTextArea textarea:focus {{
         border-color: {p['ACCENT']} !important;

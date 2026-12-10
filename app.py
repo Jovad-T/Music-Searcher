@@ -1827,7 +1827,7 @@ elif st.session_state.current_view == "AI":
         must_include_raw = st.text_area(
             "🎯 필수 포함 희망곡 (한 줄에 1곡 — 100% 무조건 포함)",
             placeholder="예:\nFisher - Losing It\nPeggy Gou - (It Goes Like) Nanana\nHUGEL - Morenita",
-            height=90,
+            height=135,
             key="ai_must_include_tracks",
             help="여기에 적은 곡들은 AI가 빠뜨리지 않도록 프롬프트 최우선 반영 + 생성 후 코드 검증으로 100% 포함을 보장합니다.",
         )
