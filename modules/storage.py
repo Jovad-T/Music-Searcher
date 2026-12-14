@@ -65,6 +65,7 @@ def load_desktop_settings():
         "direct_save": True,
         "auto_analyze": True,
         "embed_artwork": True,
+        "save_artwork_file": True,
         "save_dir": DEFAULT_DESKTOP_SAVE_DIR,
     }
     saved = read_json_store("settings", {})
@@ -84,6 +85,7 @@ def save_desktop_settings():
             "direct_save": st.session_state.get("desktop_direct_save", True),
             "auto_analyze": st.session_state.get("desktop_auto_analyze", True),
             "embed_artwork": st.session_state.get("embed_artwork", True),
+            "save_artwork_file": st.session_state.get("save_artwork_file", True),
             "save_dir": st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR),
         },
     )

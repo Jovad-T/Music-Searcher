@@ -583,13 +583,14 @@ def _estimate_size_mb(duration, active_fmt):
     return f"{mb:.1f} MB"
 
 
-def _fetch_cover_art_file(clean_title, i_dict, work_dir):
-    """Find the best square cover art: official Deezer/iTunes album art first, then the YouTube/SoundCloud thumbnail (center-cropped)."""
+def _fetch_cover_art_bytes(clean_title, i_dict=None, fallback_thumb_url=""):
+    """Find the best square cover art as baseline JPEG bytes: Deezer/iTunes album art first, then YouTube/SoundCloud thumbnail (center-cropped)."""
     import io
     from PIL import Image
 
+    i_dict = i_dict or {}
     raw_bytes = None
-    q = re.sub(r"\[.*?\]|\((?:official|lyric|audio|video|mv|hd|4k)[^)]*\)", "", clean_title or "", flags=re.I).strip()
+    q = re.sub(r"\[.*?\]|\((?:official|lyric|audio|video|mv|hd|4k)[^)]*\)", "", clean_title or i_dict.get("title", "") or "", flags=re.I).strip()
     q_toks = _track_match_tokens(q)
 
     def _good_match(cand_text):
@@ -630,22 +631,35 @@ def _fetch_cover_art_file(clean_title, i_dict, work_dir):
             pass
 
     # 3. Source thumbnail (YouTube maxres -> hq, SoundCloud artwork)
-    if raw_bytes is None and i_dict:
+    if raw_bytes is None:
         thumb_urls = []
-        vid_id = i_dict.get("id") or ""
-        if "youtube" in str(i_dict.get("extractor", "")).lower() and len(vid_id) == 11:
+        vid_id = str(i_dict.get("id") or "")
+        src_hint = " ".join([
+            str(i_dict.get("extractor", "")),
+            str(i_dict.get("platform", "")),
+            str(i_dict.get("webpage_url", "")),
+            str(i_dict.get("url", "")),
+        ]).lower()
+        if ("youtu" in src_hint or (not src_hint.strip() and len(vid_id) == 11)) and len(vid_id) == 11:
             thumb_urls += [f"https://i.ytimg.com/vi/{vid_id}/maxresdefault.jpg", f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"]
         thumbs = sorted(
-            [t for t in (i_dict.get("thumbnails") or []) if t.get("url")],
+            [t for t in (i_dict.get("thumbnails") or []) if isinstance(t, dict) and t.get("url")],
             key=lambda t: (t.get("width") or 0) * (t.get("height") or 0),
             reverse=True,
         )
         thumb_urls += [t["url"] for t in thumbs[:3]]
-        if i_dict.get("thumbnail"):
-            thumb_urls.append(i_dict["thumbnail"])
+        for extra_u in (i_dict.get("thumbnail"), fallback_thumb_url):
+            if extra_u and isinstance(extra_u, str) and extra_u.startswith("http"):
+                if "sndcdn.com" in extra_u and "-large." in extra_u:
+                    thumb_urls.insert(0, extra_u.replace("-large.", "-t500x500."))
+                thumb_urls.append(extra_u)
+        seen_urls = set()
         for tu in thumb_urls:
+            if tu in seen_urls:
+                continue
+            seen_urls.add(tu)
             try:
-                tr = requests.get(tu, timeout=8)
+                tr = requests.get(tu, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
                 if tr.status_code == 200 and len(tr.content) > 3000:
                     raw_bytes = tr.content
                     break
@@ -659,16 +673,59 @@ def _fetch_cover_art_file(clean_title, i_dict, work_dir):
         img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         w, h = img.size
         side = min(w, h)
+        if side < 100:
+            return None
         if abs(w - h) > 4:
             left, top = (w - side) // 2, (h - side) // 2
             img = img.crop((left, top, left + side, top + side))
         if side > 1000:
             img = img.resize((1000, 1000), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=92, progressive=False, optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _fetch_cover_art_file(clean_title, i_dict, work_dir):
+    """Write normalized cover art JPEG into work_dir and return its path (or None)."""
+    art_bytes = _fetch_cover_art_bytes(clean_title, i_dict)
+    if not art_bytes:
+        return None
+    try:
         out_path = os.path.join(work_dir, f"cover_{uuid.uuid4().hex[:8]}.jpg")
-        img.save(out_path, "JPEG", quality=92)
+        with open(out_path, "wb") as f:
+            f.write(art_bytes)
         return out_path
     except Exception:
         return None
+
+
+def _save_artwork_next_to_audio(art_bytes, audio_dest_path):
+    if not art_bytes or not audio_dest_path:
+        return None
+    try:
+        art_path = os.path.splitext(audio_dest_path)[0] + ".jpg"
+        with open(art_path, "wb") as af:
+            af.write(art_bytes)
+        return art_path
+    except Exception:
+        return None
+
+
+def _save_standalone_artwork_to_folder(art_bytes, title, save_dir):
+    if not art_bytes:
+        return None
+    os.makedirs(save_dir, exist_ok=True)
+    safe_base = re.sub(r'[\\*?:"<>|/]', "", str(title or "artwork")).strip() or "artwork"
+    dest = os.path.join(save_dir, f"{safe_base}.jpg")
+    counter = 1
+    while os.path.exists(dest):
+        dest = os.path.join(save_dir, f"{safe_base} ({counter}).jpg")
+        counter += 1
+    with open(dest, "wb") as af:
+        af.write(art_bytes)
+    return dest
 
 
 def _embed_cover_art(audio_path, target_codec, cover_path):
@@ -836,12 +893,19 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
                 except Exception:
                     pass
 
-    if st.session_state.get("embed_artwork", True) and os.path.exists(final_file_path):
-        prog_bar.progress(0.94, text="🖼️ 앨범 아트워크 검색 · 삽입 중...")
+    art_bytes = None
+    want_embed_art = st.session_state.get("embed_artwork", True)
+    want_save_art = st.session_state.get("save_artwork_file", True)
+    if (want_embed_art or want_save_art) and os.path.exists(final_file_path):
+        prog_bar.progress(0.94, text="🖼️ 앨범 아트워크 검색 · 적용 중...")
         cover_file = None
         try:
-            cover_file = _fetch_cover_art_file(clean_t, i_dict, down_dir)
-            _embed_cover_art(final_file_path, target_codec, cover_file)
+            art_bytes = _fetch_cover_art_bytes(clean_t, i_dict)
+            if want_embed_art and art_bytes:
+                cover_file = os.path.join(down_dir, f"cover_{uuid.uuid4().hex[:8]}.jpg")
+                with open(cover_file, "wb") as cf:
+                    cf.write(art_bytes)
+                _embed_cover_art(final_file_path, target_codec, cover_file)
         except Exception:
             pass
         finally:
@@ -850,7 +914,7 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
                 except Exception: pass
 
     prog_bar.progress(0.97, text="💾 파일 저장 마무리 중...")
-    return clean_t, final_file_path, det
+    return clean_t, final_file_path, det, art_bytes
 
 
 def _format_analysis_badge(det):
@@ -1084,12 +1148,14 @@ def _batch_download_playlist_in_order(playlist_title, track_queries, active_fmt,
 
             best_vid = valid[0]
             sub_prog = sub_prog_slot.progress(0.0, text=f"#{num_tag} {q} 다운로드 중...")
-            clean_t, final_path, _ = _extract_audio_with_progress(
+            clean_t, final_path, _, art_bytes = _extract_audio_with_progress(
                 best_vid["url"], target_codec, active_fmt, f"batch_{num_tag}", st.session_state.local_dir, sub_prog
             )
             if os.path.exists(final_path):
                 numbered_title = f"{num_tag}_{clean_t}"
                 dest_path = save_to_desktop_folder(final_path, numbered_title, target_codec, out_folder)
+                if st.session_state.get("save_artwork_file", True) and art_bytes:
+                    _save_artwork_next_to_audio(art_bytes, dest_path)
                 saved_files.append(os.path.basename(dest_path))
             else:
                 failed_tracks.append(f"#{num_tag} {q} (파일 생성 실패)")
@@ -1131,7 +1197,7 @@ def render_inline_search_box(target_id):
                 v_title = video.get('title', 'Unknown')
                 unique_k = f"{target_id}_{r_idx}_{video.get('id', uuid.uuid4().hex[:6])}"
                 
-                c_title, c_play, c_dl = st.columns([6.0, 1.8, 2.2])
+                c_title, c_play, c_art, c_dl = st.columns([5.3, 1.5, 1.0, 2.2])
                 with c_title:
                     st.markdown(f"<div style='padding-top:6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;'>{yt_icon} <span style='color:{C_TEXT_MAIN}; font-size:14px; font-weight:600;'>{v_title}</span> <span style='color:{C_TEXT_DARK}; font-size:13px;'>({t_str})</span></div>", unsafe_allow_html=True)
                 with c_play:
@@ -1148,6 +1214,36 @@ def render_inline_search_box(target_id):
                                     st.warning("재생 가능한 스트림을 찾지 못했습니다.")
                             except Exception:
                                 st.warning("재생 불가")
+                with c_art:
+                    ready_art_map = st.session_state.setdefault("ready_art_downloads", {})
+                    if unique_k in ready_art_map:
+                        a_info = ready_art_map[unique_k]
+                        st.download_button(
+                            label="🖼️ JPG",
+                            data=a_info["bytes"],
+                            file_name=a_info["filename"],
+                            mime="image/jpeg",
+                            key=f"save_art_inl_{unique_k}",
+                            help="아트워크 이미지 저장",
+                            use_container_width=True,
+                        )
+                    else:
+                        if st.button("🖼️", key=f"inl_art_{unique_k}", help="고화질 아트워크(.jpg) 다운로드", use_container_width=True):
+                            with st.spinner("아트워크 검색 중..."):
+                                art_b = _fetch_cover_art_bytes(v_title, video, fallback_thumb_url=video.get("thumbnail", ""))
+                                if art_b:
+                                    if IS_DESKTOP and st.session_state.get("desktop_direct_save", True):
+                                        saved_art = _save_standalone_artwork_to_folder(
+                                            art_b, v_title, st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
+                                        )
+                                        st.session_state.inline_dl_status[unique_k] = f"🖼️ 아트워크 저장 완료: {os.path.basename(saved_art)}"
+                                    else:
+                                        safe_art = re.sub(r'[\\*?:"<>|/]', "", str(v_title or "artwork")).strip() or "artwork"
+                                        ready_art_map[unique_k] = {"bytes": art_b, "filename": f"{safe_art}.jpg"}
+                                        st.session_state.inline_dl_status[unique_k] = "🖼️ 아트워크 준비 완료! 위 [🖼️ JPG]를 누르세요"
+                                else:
+                                    st.session_state.inline_dl_status[unique_k] = "⚠️ 아트워크 이미지를 찾지 못했습니다."
+                                st.rerun()
                 with c_dl:
                     active_fmt = st.session_state.get('active_format', 'MP3')
                     if unique_k in st.session_state.get('ready_downloads', {}):
@@ -1171,7 +1267,7 @@ def render_inline_search_box(target_id):
                     target_codec = _format_to_codec(active_fmt)
                     dl_prog = inl_prog_slot.progress(0.0, text="⏳ 추출 준비 중...")
                     try:
-                        clean_t, final_file_path, det = _extract_audio_with_progress(
+                        clean_t, final_file_path, det, art_bytes = _extract_audio_with_progress(
                             video['url'], target_codec, active_fmt, f"inl_{unique_k}", st.session_state.local_dir, dl_prog
                         )
                         badge_html = _format_analysis_badge(det)
@@ -1181,9 +1277,13 @@ def render_inline_search_box(target_id):
                                     final_file_path, clean_t, target_codec,
                                     st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
                                 )
+                                art_note = ""
+                                if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                    if _save_artwork_next_to_audio(art_bytes, saved_path):
+                                        art_note = " + 🖼️JPG"
                                 saved_name = os.path.basename(saved_path)
                                 st.session_state.inline_dl_status[unique_k] = (
-                                    f"✅ 폴더 저장 완료: {saved_name} | {badge_html}" if badge_html else f"✅ 폴더 저장 완료: {saved_name}"
+                                    f"✅ 폴더 저장 완료: {saved_name}{art_note} | {badge_html}" if badge_html else f"✅ 폴더 저장 완료: {saved_name}{art_note}"
                                 )
                             else:
                                 with open(final_file_path, "rb") as f_bytes:
@@ -1191,6 +1291,11 @@ def render_inline_search_box(target_id):
                                         "bytes": f_bytes.read(),
                                         "filename": f"{clean_t}.{target_codec}",
                                         "mime": _codec_to_mime(target_codec)
+                                    }
+                                if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                    st.session_state.setdefault("ready_art_downloads", {})[unique_k] = {
+                                        "bytes": art_bytes,
+                                        "filename": f"{clean_t}.jpg"
                                     }
                                 try: os.remove(final_file_path)
                                 except: pass
@@ -1245,6 +1350,7 @@ _desktop_cfg = load_desktop_settings() if IS_DESKTOP else {}
 if 'desktop_direct_save' not in st.session_state: st.session_state.desktop_direct_save = _desktop_cfg.get("direct_save", True)
 if 'desktop_auto_analyze' not in st.session_state: st.session_state.desktop_auto_analyze = _desktop_cfg.get("auto_analyze", True)
 if 'embed_artwork' not in st.session_state: st.session_state.embed_artwork = _desktop_cfg.get("embed_artwork", True)
+if 'save_artwork_file' not in st.session_state: st.session_state.save_artwork_file = _desktop_cfg.get("save_artwork_file", True)
 if 'desktop_save_dir' not in st.session_state: st.session_state.desktop_save_dir = _desktop_cfg.get("save_dir", DEFAULT_DESKTOP_SAVE_DIR)
 if 'bookmarks' not in st.session_state: st.session_state.bookmarks = load_bookmarks()
 if 'ai_history' not in st.session_state: st.session_state.ai_history = load_ai_history()
@@ -1514,6 +1620,12 @@ with u6:
                 key="toggle_embed_artwork",
                 help="Deezer/iTunes 공식 앨범 커버(최대 1000px)를 우선 찾고, 없으면 YouTube/SoundCloud 썸네일을 정사각형으로 잘라 파일에 넣습니다. Rekordbox · CDJ · XDJ에서 표시됩니다.",
             )
+            new_save_art = st.toggle(
+                "🖼️ 아트워크 이미지(.jpg) 별도 함께 저장",
+                value=st.session_state.get("save_artwork_file", True),
+                key="toggle_save_artwork_file",
+                help="음원 저장 시 같은 폴더에 동일한 이름의 .jpg 커버 이미지를 함께 저장합니다.",
+            )
             if "pending_desktop_save_dir" in st.session_state:
                 st.session_state.input_desktop_save_dir = st.session_state.pop("pending_desktop_save_dir")
             elif "input_desktop_save_dir" not in st.session_state:
@@ -1527,11 +1639,13 @@ with u6:
                 new_direct != st.session_state.get("desktop_direct_save")
                 or new_auto_analyze != st.session_state.get("desktop_auto_analyze")
                 or new_embed_art != st.session_state.get("embed_artwork", True)
+                or new_save_art != st.session_state.get("save_artwork_file", True)
                 or new_dir.strip() != st.session_state.get("desktop_save_dir")
             ):
                 st.session_state.desktop_direct_save = new_direct
                 st.session_state.desktop_auto_analyze = new_auto_analyze
                 st.session_state.embed_artwork = new_embed_art
+                st.session_state.save_artwork_file = new_save_art
                 if new_dir.strip():
                     st.session_state.desktop_save_dir = new_dir.strip()
                 save_desktop_settings()
@@ -2786,7 +2900,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                             f"<span style='color:{C_TEXT_DARK}; font-size:12px; margin-left:24px;'>{video.get('uploader', '정보 없음')} · {time_str} · {size_str}</span></div>",
                             unsafe_allow_html=True,
                         )
-                        b1, b2, b3 = st.columns([1.2, 1.0, 1.8])
+                        b1, b2, b_art, b3 = st.columns([1.05, 0.72, 0.72, 1.55])
                     else:
                         col_info, col_meta, col_actions = st.columns([4, 3, 5])
                         with col_info:
@@ -2798,7 +2912,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                             with m2: st.markdown(f"<div class='meta-pill'>{_format_quality_label(st.session_state.active_format)}</div>", unsafe_allow_html=True)
                             with m3: st.markdown(f"<div class='meta-pill'>{time_str}</div>", unsafe_allow_html=True)
                         with col_actions:
-                            b1, b2, b3 = st.columns(3)
+                            b1, b2, b_art, b3 = st.columns([1.15, 1.05, 0.65, 1.45])
 
                     with b1:
                         if st.button("▶ Play", key=f"preview_{dl_key}", help="Instant Preview", use_container_width=True):
@@ -2821,6 +2935,37 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                             else: st.session_state.bookmarks.append(video)
                             save_bookmarks(st.session_state.bookmarks)
                             st.rerun(scope="fragment")
+                    with b_art:
+                        ready_art_map = st.session_state.setdefault("ready_art_downloads", {})
+                        if dl_key in ready_art_map:
+                            a_info = ready_art_map[dl_key]
+                            st.download_button(
+                                label="🖼️",
+                                data=a_info["bytes"],
+                                file_name=a_info["filename"],
+                                mime="image/jpeg",
+                                key=f"save_art_main_{dl_key}",
+                                help="아트워크 이미지(.jpg) 기기에 저장",
+                                use_container_width=True,
+                            )
+                        else:
+                            if st.button("🖼️", key=f"art_{dl_key}", help="고화질 아트워크(.jpg) 다운로드", use_container_width=True):
+                                with st.spinner("아트워크 검색 중..."):
+                                    v_title_raw = video.get("title", "artwork")
+                                    art_b = _fetch_cover_art_bytes(v_title_raw, video, fallback_thumb_url=video.get("thumbnail", ""))
+                                    if art_b:
+                                        if IS_DESKTOP and st.session_state.get("desktop_direct_save", True):
+                                            saved_art = _save_standalone_artwork_to_folder(
+                                                art_b, v_title_raw, st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
+                                            )
+                                            st.session_state.download_status[i] = f"🖼️ 아트워크 저장 완료: {os.path.basename(saved_art)}"
+                                        else:
+                                            safe_art = re.sub(r'[\\*?:"<>|/]', "", str(v_title_raw or "artwork")).strip() or "artwork"
+                                            ready_art_map[dl_key] = {"bytes": art_b, "filename": f"{safe_art}.jpg"}
+                                            st.session_state.download_status[i] = "🖼️ 아트워크 준비 완료! 위 [🖼️] 버튼을 눌러 저장하세요"
+                                    else:
+                                        st.session_state.download_status[i] = "⚠️ 아트워크 이미지를 찾지 못했습니다."
+                                    st.rerun(scope="fragment")
                     with b3:
                         active_f = st.session_state.active_format
                         if dl_key in st.session_state.get('ready_downloads', {}):
@@ -2845,7 +2990,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                         if i not in st.session_state.download_queue: st.session_state.download_queue.append(i)
                         dl_prog = main_prog_slot.progress(0.0, text="⏳ 오디오 추출 준비 중...")
                         try:
-                            clean_t, final_file_path, det = _extract_audio_with_progress(
+                            clean_t, final_file_path, det, art_bytes = _extract_audio_with_progress(
                                 video['url'], target_codec, active_f, f"main_{dl_key}", st.session_state.local_dir, dl_prog
                             )
                             badge_html = _format_analysis_badge(det)
@@ -2855,9 +3000,13 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                                         final_file_path, clean_t, target_codec,
                                         st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
                                     )
+                                    art_note = ""
+                                    if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                        if _save_artwork_next_to_audio(art_bytes, saved_path):
+                                            art_note = " + 🖼️JPG"
                                     saved_name = os.path.basename(saved_path)
                                     st.session_state.download_status[i] = (
-                                        f"✅ 폴더 저장 완료: {saved_name} | {badge_html}" if badge_html else f"✅ 폴더 저장 완료: {saved_name}"
+                                        f"✅ 폴더 저장 완료: {saved_name}{art_note} | {badge_html}" if badge_html else f"✅ 폴더 저장 완료: {saved_name}{art_note}"
                                     )
                                 else:
                                     with open(final_file_path, "rb") as f_bytes:
@@ -2867,6 +3016,11 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                                         "filename": f"{clean_t}.{target_codec}",
                                         "mime": _codec_to_mime(target_codec)
                                     }
+                                    if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                        st.session_state.setdefault("ready_art_downloads", {})[dl_key] = {
+                                            "bytes": art_bytes,
+                                            "filename": f"{clean_t}.jpg"
+                                        }
                                     try: os.remove(final_file_path)
                                     except: pass
                                     st.session_state.download_status[i] = (
