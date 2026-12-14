@@ -1,0 +1,87 @@
+name: Build Windows Installer
+
+on:
+  push:
+    branches: [ main, master, 'fix/**', 'feat/**' ]
+    paths:
+      - 'app.py'
+      - 'modules/**'
+      - 'desktop/**'
+      - 'mobile_app/**'
+      - 'models/**'
+      - 'requirements-desktop.txt'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $nsisDir = "C:\Program Files (x86)\NSIS"
+          if (-not (Test-Path (Join-Path $nsisDir "makensis.exe"))) {
+            $found = Get-ChildItem -Path "C:\Program Files*","C:\ProgramData\chocolatey" -Filter "makensis.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $found) { throw "makensis.exe not found after choco install nsis" }
+            $nsisDir = $found.DirectoryName
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+          & (Join-Path $nsisDir "makensis.exe") /VERSION
+
+      - name: Download standalone FFmpeg binaries
+        shell: pwsh
+        run: |
+          $ffRoot = Join-Path $env:RUNNER_TEMP "ffmpeg-standalone"
+          $ffZip = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+          New-Item -ItemType Directory -Force -Path $ffRoot | Out-Null
+
+          $urls = @(
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          )
+          $downloaded = $false
+          foreach ($u in $urls) {
+            try {
+              Write-Output "Downloading FFmpeg from $u ..."
+              Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $ffZip -TimeoutSec 180
+              $downloaded = $true
+              break
+            } catch {
+              Write-Warning "Failed to download from $u : $_"
+            }
+          }
+          if (-not $downloaded) { throw "Could not download standalone FFmpeg archive" }
+
+          Expand-Archive -Path $ffZip -DestinationPath $ffRoot -Force
+          $ffExe = Get-ChildItem -Path $ffRoot -Filter "ffmpeg.exe" -Recurse | Where-Object { $_.Length -gt 10MB } | Select-Object -First 1
+          if (-not $ffExe) { throw "Real ffmpeg.exe binary not found in extracted archive" }
+
+          Write-Output "Using FFmpeg from $($ffExe.DirectoryName) ($($ffExe.Length) bytes)"
+          Add-Content -Path $env:GITHUB_PATH -Value $ffExe.DirectoryName
+
+      - name: Prepare bundled Python runtime and FFmpeg
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\desktop\prepare_runtime.ps1"
+
+      - name: Build MusicSearcher.exe and NSIS setup installer
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\desktop\build_setup.ps1"
+          $setup = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\release\MusicSearcher-Setup-*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Installer .exe was not produced!" }
+          Write-Output "Built installer: $($setup.FullName) ($([Math]::Round($setup.Length / 1MB, 2)) MB)"
+          Get-FileHash -Path $setup.FullName -Algorithm SHA256
+
+      - name: Upload Windows Installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicSearcher-Windows-Setup
+          path: release/MusicSearcher-Setup-*.exe
+          retention-days: 30
