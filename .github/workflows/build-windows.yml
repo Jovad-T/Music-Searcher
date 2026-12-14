@@ -12,6 +12,14 @@ on:
       - 'requirements-desktop.txt'
       - '.github/workflows/build-windows.yml'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish built installer to GitHub Releases'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -85,3 +93,49 @@ jobs:
           name: MusicSearcher-Windows-Setup
           path: release/MusicSearcher-Setup-*.exe
           retention-days: 30
+
+      - name: Publish Windows Installer to GitHub Release
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $setup = Get-ChildItem -Path "$env:GITHUB_WORKSPACE\release\MusicSearcher-Setup-*.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Installer .exe not found!" }
+
+          if ($setup.Name -match 'MusicSearcher-Setup-(.+)\.exe$') {
+            $ver = $Matches[1]
+          } else {
+            throw "Could not parse version from $($setup.Name)"
+          }
+          $tag = "v$ver"
+
+          $notesLines = @(
+            "## Music Searcher $tag (Windows Installer)",
+            "",
+            "### 주요 기능",
+            "- 8개 전체 메뉴 포함: **SEARCH · TRACKS · AI STUDIO · LIBRARY · ACADEMY · CLIPS · CAREER · SAVED**",
+            "- MP3 / FLAC / AIFF(16-bit 44.1kHz) 추출 및 앨범 아트워크 자동 삽입 + 단독 JPG 아트워크 저장/다운로드",
+            "- 하모닉 믹스셋 빌더, 실시간 DJ 차트(Beatport·DJcity·Soundeo), KeyNet ONNX 딥러닝 키 분석 엔진 기본 포함",
+            '- Windows 런처 IPv4 + IPv6(`::1`) 포트 충돌 방지 수정',
+            "",
+            "### 설치 방법",
+            ('아래 **Assets**에서 `' + $setup.Name + '`을 다운로드해 실행하세요.')
+          )
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null | Out-Null
+          $relExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($relExists) {
+            Write-Output "Updating existing release $tag with $($setup.Name)..."
+            gh release upload $tag $setup.FullName --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            Write-Output "Creating release $tag with $($setup.Name)..."
+            gh release create $tag $setup.FullName --repo $env:GITHUB_REPOSITORY --target main --title "Music Searcher $tag" --notes-file $notesFile
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release $tag" }
