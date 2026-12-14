@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -619,7 +620,7 @@ namespace MusicSearcherLauncher
 
         private static int FindAvailablePort(int preferred)
         {
-            for (int p = preferred; p < preferred + 40; p++)
+            for (int p = preferred; p < preferred + 100; p++)
             {
                 if (IsPortFree(p)) return p;
             }
@@ -632,12 +633,24 @@ namespace MusicSearcherLauncher
 
         private static bool IsPortFree(int port)
         {
-            TcpListener listener = null;
+            // 1. Check all active TCP listeners (IPv4 0.0.0.0 / 127.0.0.1 AND IPv6 :: / ::1)
             try
             {
-                listener = new TcpListener(IPAddress.Loopback, port);
-                listener.Start();
-                return true;
+                var endpoints = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners();
+                foreach (var ep in endpoints)
+                {
+                    if (ep.Port == port) return false;
+                }
+            }
+            catch { }
+
+            // 2. Verify IPv4 loopback bind
+            TcpListener v4Listener = null;
+            try
+            {
+                v4Listener = new TcpListener(IPAddress.Loopback, port);
+                v4Listener.ExclusiveAddressUse = true;
+                v4Listener.Start();
             }
             catch
             {
@@ -645,8 +658,30 @@ namespace MusicSearcherLauncher
             }
             finally
             {
-                if (listener != null) { try { listener.Stop(); } catch { } }
+                if (v4Listener != null) { try { v4Listener.Stop(); } catch { } }
             }
+
+            // 3. Verify IPv6 loopback bind when OS supports IPv6 (Windows resolves localhost to ::1 first)
+            if (Socket.OSSupportsIPv6)
+            {
+                TcpListener v6Listener = null;
+                try
+                {
+                    v6Listener = new TcpListener(IPAddress.IPv6Loopback, port);
+                    v6Listener.ExclusiveAddressUse = true;
+                    v6Listener.Start();
+                }
+                catch
+                {
+                    return false;
+                }
+                finally
+                {
+                    if (v6Listener != null) { try { v6Listener.Stop(); } catch { } }
+                }
+            }
+
+            return true;
         }
 
         private static string FindPythonExecutable(string baseDir)

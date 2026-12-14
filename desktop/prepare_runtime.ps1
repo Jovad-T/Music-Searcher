@@ -52,6 +52,7 @@ $packages = @(
     "yt-dlp",
     "librosa",
     "numpy",
+    "onnxruntime",
     "requests",
     "groq",
     "google-genai",
