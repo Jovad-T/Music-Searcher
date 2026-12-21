@@ -115,6 +115,7 @@ jobs:
             "",
             "### 주요 기능",
             "- 8개 전체 메뉴 포함: **SEARCH · TRACKS · AI STUDIO · LIBRARY · ACADEMY · CLIPS · CAREER · SAVED**",
+            "- **SEARCH 탭 장르 통합 검색(DJ 풀)**: Beatport · Soundeo · Traxsource · DJcity · BPM Supreme 병렬 디깅, 장르 동의어 자동 매핑, 중복 인기곡 배지, 원클릭 풀버전 추출",
             "- MP3 / FLAC / AIFF(16-bit 44.1kHz) 추출 및 앨범 아트워크 자동 삽입 + 단독 JPG 아트워크 저장/다운로드",
             "- 하모닉 믹스셋 빌더, 실시간 DJ 차트(Beatport·DJcity·Soundeo), KeyNet ONNX 딥러닝 키 분석 엔진 기본 포함",
             '- Windows 런처 IPv4 + IPv6(`::1`) 포트 충돌 방지 수정',

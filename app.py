@@ -59,11 +59,14 @@ from modules.mixset_builder import build_dj_mixset_mp3
 from modules.dj_charts import (
     ALL_DJ_GENRES,
     AVAILABLE_CHART_SOURCES,
+    QUICK_DIGGING_GENRES,
+    TOTAL_DIGGING_POOLS,
     enforce_must_include_tracks,
     extract_query_from_dj_pool_url,
     gather_live_dj_charts,
     parse_must_include_tracks,
     resolve_target_track_count,
+    search_dj_pools_by_genre,
 )
 from modules.ai_models import (
     clear_model_cache,
@@ -80,7 +83,7 @@ try:
 except Exception:
     ensure_embedded_mobile_server = None
 
-APP_VERSION = "2.9.2"
+APP_VERSION = "2.9.3"
 
 # 콘솔 경고문 숨김 처리
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -1326,6 +1329,7 @@ def render_inline_search_box(target_id):
         st.markdown("</div>", unsafe_allow_html=True)
 
 def trigger_search(query_str):
+    st.session_state.search_mode = "track"
     st.session_state.search_input_value = query_str
     st.session_state.search_query = query_str
     st.session_state.auto_search = True
@@ -1357,6 +1361,19 @@ if 'ai_history' not in st.session_state: st.session_state.ai_history = load_ai_h
 if 'current_view' not in st.session_state: st.session_state.current_view = "Search"
 if 'search_query' not in st.session_state: st.session_state.search_query = ""
 if 'search_results' not in st.session_state: st.session_state.search_results = []
+if 'search_mode' not in st.session_state: st.session_state.search_mode = "track"
+if 'pool_genre_query' not in st.session_state: st.session_state.pool_genre_query = ""
+if 'pool_selected_sources' not in st.session_state: st.session_state.pool_selected_sources = list(TOTAL_DIGGING_POOLS)
+if 'pool_search_result' not in st.session_state: st.session_state.pool_search_result = None
+if 'pool_filter_source' not in st.session_state: st.session_state.pool_filter_source = "전체"
+if 'pool_text_filter' not in st.session_state: st.session_state.pool_text_filter = ""
+if 'pool_page' not in st.session_state: st.session_state.pool_page = 1
+if 'pool_active_preview' not in st.session_state: st.session_state.pool_active_preview = None
+if 'pool_preview_url' not in st.session_state: st.session_state.pool_preview_url = None
+if 'pool_preview_mime' not in st.session_state: st.session_state.pool_preview_mime = None
+if 'pool_dl_status' not in st.session_state: st.session_state.pool_dl_status = {}
+if 'pool_inline_target' not in st.session_state: st.session_state.pool_inline_target = None
+if 'pool_inline_results' not in st.session_state: st.session_state.pool_inline_results = []
 if 'page' not in st.session_state: st.session_state.page = 1
 if 'active_preview' not in st.session_state: st.session_state.active_preview = None
 if 'preview_url' not in st.session_state: st.session_state.preview_url = None
@@ -2719,15 +2736,456 @@ elif st.session_state.current_view == "Tracklist":
 elif st.session_state.current_view in ["Search", "Bookmarks"]:
     is_split = st.session_state.current_view == "Search" and bool(st.session_state.get("soundeo_split"))
 
+    _POOL_BADGE_COLORS = {
+        "Beatport": "#01FF95",
+        "Soundeo": "#00D4FF",
+        "Traxsource": "#FF8C2E",
+        "DJcity": "#B77BFF",
+        "BPM Supreme": "#FF4D6D",
+    }
+
+    def _pool_badges_html(sources, pool_count=1):
+        parts = []
+        if pool_count >= 2:
+            parts.append(
+                f"<span style='display:inline-block; font-size:11px; font-weight:800; "
+                f"color:#FFF; background:linear-gradient(90deg,#FF4D6D,#FF8C2E); "
+                f"border-radius:4px; padding:1px 7px; margin-right:5px; vertical-align:middle;'>"
+                f"🔥 {pool_count}개 풀 동시 인기</span>"
+            )
+        for src in (sources or []):
+            col = _POOL_BADGE_COLORS.get(src, C_ACCENT)
+            # In light mode, darken neon green slightly for crisp legibility
+            txt_col = "#008A50" if (src == "Beatport" and st.session_state.app_theme == "Light") else (
+                "#0284C7" if (src == "Soundeo" and st.session_state.app_theme == "Light") else col
+            )
+            parts.append(
+                f"<span style='display:inline-block; font-size:11px; font-weight:800; "
+                f"color:{txt_col}; background:{col}1C; border:1px solid {col}66; "
+                f"border-radius:4px; padding:1px 6px; margin-right:4px; vertical-align:middle;'>{src}</span>"
+            )
+        return "".join(parts)
+
+    def _find_best_full_audio_candidate(track_query):
+        """Find best full-length YouTube/SoundCloud candidate for one-click extraction from DJ Pool results."""
+        cands = fetch_tracks("YouTube", track_query)
+        valid = [v for v in cands if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720]
+        non_vevo = [
+            v for v in valid
+            if "vevo" not in str(v.get("uploader", "")).lower()
+            and not str(v.get("uploader", "")).lower().endswith(" - topic")
+        ]
+        if non_vevo:
+            return non_vevo[0]
+        if valid:
+            return valid[0]
+        sc_cands = fetch_tracks("SoundCloud", track_query)
+        sc_valid = [
+            v for v in sc_cands
+            if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720 and not (29 <= v["duration"] <= 31)
+        ]
+        return sc_valid[0] if sc_valid else None
+
     @st.fragment
     def _render_search_right_pane(split_mode):
         if 'pending_search_query' in st.session_state:
             _pq_frag = st.session_state.pop('pending_search_query')
+            st.session_state.search_mode = "track"
             st.session_state.search_input_value = _pq_frag
             st.session_state.search_query = _pq_frag
             st.session_state.auto_search = True
 
         if st.session_state.current_view == "Search":
+            # 🔀 검색 모드 전환 바: 일반 곡·링크 검색 vs 장르 통합 검색 (DJ 풀)
+            m_col1, m_col2 = st.columns(2, gap="small")
+            is_pool_mode = st.session_state.get("search_mode", "track") == "genre_pool"
+            with m_col1:
+                if st.button(
+                    "🔍 곡·링크 검색 (YouTube · SoundCloud)",
+                    type="primary" if not is_pool_mode else "secondary",
+                    use_container_width=True,
+                    key="btn_search_mode_track",
+                ):
+                    st.session_state.search_mode = "track"
+                    st.rerun(scope="fragment")
+            with m_col2:
+                if st.button(
+                    "🎛️ 장르 통합 검색 (DJ 풀 · Beatport · Soundeo · BPM Supreme · DJcity)",
+                    type="primary" if is_pool_mode else "secondary",
+                    use_container_width=True,
+                    key="btn_search_mode_genre_pool",
+                ):
+                    st.session_state.search_mode = "genre_pool"
+                    st.rerun(scope="fragment")
+
+            # ========================================================
+            # 🎛️ 모드 B: 장르 통합 검색 (DJ 풀 Total Digging)
+            # ========================================================
+            if is_pool_mode:
+                if "pending_pool_genre" in st.session_state:
+                    _pg_val = st.session_state.pop("pending_pool_genre")
+                    st.session_state.pool_genre_input = _pg_val
+                    st.session_state.pool_genre_query = _pg_val
+                    st.session_state._trigger_pool_dig = True
+
+                with st.form(key="dj_pool_genre_form"):
+                    fg_c1, fg_c2 = st.columns([7.8, 2.2] if not split_mode else [6.8, 3.2], vertical_alignment="center")
+                    with fg_c1:
+                        pool_g_input = st.text_input(
+                            "DJ 장르 통합 검색",
+                            value=st.session_state.get("pool_genre_query", ""),
+                            label_visibility="collapsed",
+                            placeholder="장르 입력 (예: Disco House, 디스코 하우스, Afro House, Tech House, Hip-Hop, Amapiano...)",
+                            autocomplete="off",
+                            key="pool_genre_input",
+                        )
+                    with fg_c2:
+                        pool_submit = st.form_submit_button("🎛️ 통합 디깅", type="primary", use_container_width=True)
+
+                sel_pools = st.multiselect(
+                    "검색 대상 DJ 풀",
+                    options=TOTAL_DIGGING_POOLS,
+                    default=st.session_state.get("pool_selected_sources", list(TOTAL_DIGGING_POOLS)),
+                    key="pool_sources_multiselect",
+                    label_visibility="collapsed",
+                    placeholder="검색할 DJ 풀 선택 (기본: 전체 5개 풀)",
+                )
+                st.session_state.pool_selected_sources = sel_pools or list(TOTAL_DIGGING_POOLS)
+
+                # 빠른 인기 장르 원클릭 버튼
+                q_per_row = 5 if not split_mode else 5
+                for r_start in range(0, len(QUICK_DIGGING_GENRES), q_per_row):
+                    row_genres = QUICK_DIGGING_GENRES[r_start:r_start + q_per_row]
+                    q_cols = st.columns(len(row_genres), gap="small")
+                    for qc, g_lbl in zip(q_cols, row_genres):
+                        with qc:
+                            is_cur_g = st.session_state.get("pool_genre_query", "").strip().lower() == g_lbl.lower()
+                            if st.button(
+                                g_lbl,
+                                type="primary" if is_cur_g else "secondary",
+                                key=f"quick_dig_g_{g_lbl}",
+                                use_container_width=True,
+                            ):
+                                st.session_state.pending_pool_genre = g_lbl
+                                st.rerun(scope="fragment")
+
+                do_pool_dig = pool_submit or st.session_state.pop("_trigger_pool_dig", False)
+                if do_pool_dig:
+                    g_query = (st.session_state.get("pool_genre_input") or st.session_state.get("pool_genre_query") or "").strip()
+                    if g_query:
+                        st.session_state.pool_genre_query = g_query
+                        st.session_state.pool_page = 1
+                        st.session_state.pool_filter_source = "전체"
+                        st.session_state.pool_active_preview = None
+                        st.session_state.pool_preview_url = None
+                        st.session_state.pool_dl_status = {}
+                        st.session_state.pool_inline_target = None
+                        with st.spinner(f"🎛️ '{g_query}' 장르를 {len(st.session_state.pool_selected_sources)}개 DJ 풀에서 병렬 통합 디깅 중..."):
+                            st.session_state.pool_search_result = search_dj_pools_by_genre(
+                                g_query,
+                                selected_pools=st.session_state.pool_selected_sources,
+                                limit_per_pool=25,
+                            )
+                    else:
+                        st.warning("검색할 장르를 입력하거나 아래 인기 장르 버튼을 선택해주세요!")
+
+                res = st.session_state.get("pool_search_result")
+                if not res:
+                    st.markdown(
+                        f"<div style='margin-top:24px; padding:26px 22px; background:{C_BG_CARD}; "
+                        f"border:1px solid {C_BORDER}; border-radius:12px; text-align:center;'>"
+                        f"<div style='font-size:17px; font-weight:800; color:{C_ACCENT}; margin-bottom:8px;'>🎛️ DJ 풀 장르 통합 검색 (Total Digging)</div>"
+                        f"<div style='font-size:14px; color:{C_TEXT_SUB}; line-height:1.7;'>"
+                        f"<b>Beatport · Soundeo · Traxsource · DJcity · BPM Supreme</b>을 한 번에 병렬 조회합니다.<br>"
+                        f"예) <b>Disco House</b> 입력 시 Beatport(Funky House·Nu Disco), Traxsource(Jackin House·Nu Disco), Soundeo(Funky House·Nu Disco)로 자동 동의어 매핑 후 중복 인기곡을 최상단에 묶어 보여줍니다."
+                        f"</div></div>",
+                        unsafe_allow_html=True,
+                    )
+                    return
+
+                # 검색 요약 + 동의어 매핑 안내 배너
+                mp = res.get("mapping") or {}
+                counts = res.get("counts") or {}
+                all_pool_tracks = res.get("tracks") or []
+                overlap_cnt = res.get("overlap_count", 0)
+                elapsed_s = res.get("elapsed_sec", 0)
+
+                map_parts = []
+                if "Beatport" in counts:
+                    map_parts.append(f"Beatport({', '.join(mp.get('beatport') or [])})")
+                if "Soundeo" in counts:
+                    sd_names = [n for _, n in (mp.get("soundeo") or [])] or [mp.get("query", "")]
+                    map_parts.append(f"Soundeo({', '.join(sd_names)})")
+                if "Traxsource" in counts:
+                    map_parts.append(f"Traxsource({', '.join(mp.get('traxsource') or [])})")
+                if "DJcity" in counts:
+                    map_parts.append(f"DJcity({', '.join((mp.get('djcity') or [])[:2])})")
+                if "BPM Supreme" in counts:
+                    map_parts.append(f"BPM Supreme({', '.join((mp.get('bpmsupreme') or [])[:2])})")
+
+                cnt_badges = " &nbsp;·&nbsp; ".join(f"<b>{p}</b> {c}곡" for p, c in counts.items())
+                st.markdown(
+                    f"<div style='margin:10px 0 8px 0; padding:10px 14px; background:{C_BG_CARD}; "
+                    f"border:1px solid {C_BORDER}; border-left:3px solid {C_ACCENT}; border-radius:8px; font-size:12.5px; line-height:1.65;'>"
+                    f"<div style='color:{C_TEXT_MAIN}; font-weight:700;'>"
+                    f"🎛️ <b>{res.get('query')}</b> 통합 결과: 총 <b>{len(all_pool_tracks)}곡</b> "
+                    f"(<span style='color:{C_WARN}; font-weight:800;'>🔥 중복 인기 {overlap_cnt}곡</span> · ⏱ {elapsed_s}초) &nbsp;|&nbsp; {cnt_badges}"
+                    f"</div>"
+                    f"<div style='color:{C_TEXT_MUTED}; margin-top:3px;'>🎯 자동 동의어 매핑: {' · '.join(map_parts)}</div>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+
+                # 결과 내 필터 바 (출처 필터 + 키워드 필터)
+                f_opts = ["전체"]
+                if overlap_cnt > 0:
+                    f_opts.append(f"🔥 중복 인기곡 ({overlap_cnt})")
+                for p in TOTAL_DIGGING_POOLS:
+                    if p in counts:
+                        f_opts.append(f"{p} ({counts[p]})")
+
+                fc1, fc2 = st.columns([4.5, 5.5], gap="small")
+                with fc1:
+                    picked_filter = st.selectbox(
+                        "출처 필터",
+                        options=f_opts,
+                        label_visibility="collapsed",
+                        key="pool_source_filter_box",
+                    )
+                with fc2:
+                    kw_filter = st.text_input(
+                        "결과 내 검색",
+                        placeholder="결과 내 아티스트·곡명·레이블 필터링...",
+                        label_visibility="collapsed",
+                        key="pool_kw_filter_box",
+                    ).strip().lower()
+
+                filtered_pool_tracks = []
+                for tr in all_pool_tracks:
+                    if picked_filter.startswith("🔥"):
+                        if tr.get("pool_count", 1) < 2:
+                            continue
+                    elif picked_filter != "전체":
+                        p_name_only = picked_filter.rsplit(" (", 1)[0]
+                        if p_name_only not in (tr.get("sources") or []):
+                            continue
+                    if kw_filter:
+                        hay = f"{tr.get('title', '')} {tr.get('label', '')} {tr.get('genre', '')}".lower()
+                        if kw_filter not in hay:
+                            continue
+                    filtered_pool_tracks.append(tr)
+
+                total_p = len(filtered_pool_tracks)
+                if total_p == 0:
+                    st.info("조건에 맞는 트랙이 없습니다. 다른 장르나 필터를 선택해보세요.")
+                    return
+
+                p_per_page = 30
+                p_total_pages = max(1, (total_p - 1) // p_per_page + 1)
+                if st.session_state.pool_page > p_total_pages:
+                    st.session_state.pool_page = p_total_pages
+                p_start = (st.session_state.pool_page - 1) * p_per_page
+                p_items = filtered_pool_tracks[p_start:p_start + p_per_page]
+
+                st.markdown(
+                    f"<div class='bp-sec-head'><span>DJ POOL DIGGING</span> ({total_p} TRACKS) · [{st.session_state.active_format} MODE]</div>",
+                    unsafe_allow_html=True,
+                )
+
+                with st.container(border=True):
+                    for loc_idx, tr in enumerate(p_items):
+                        g_idx = p_start + loc_idx
+                        t_title = tr.get("title", "Unknown")
+                        p_key = f"pool_{g_idx}_{abs(hash(t_title)) % 1000000}"
+                        badges_html = _pool_badges_html(tr.get("sources"), tr.get("pool_count", 1))
+                        meta_bits = [b for b in [tr.get("label"), tr.get("genre"), tr.get("release_date"), tr.get("duration_str")] if b]
+                        meta_line = " · ".join(meta_bits) if meta_bits else " · ".join(tr.get("match_notes") or [])
+                        cov_u = tr.get("cover_url") or ""
+                        cov_html = (
+                            f"<img src='{cov_u}' style='width:42px; height:42px; border-radius:6px; object-fit:cover; "
+                            f"margin-right:10px; border:1px solid {C_BORDER}; flex-shrink:0;' />"
+                            if cov_u else ""
+                        )
+
+                        if split_mode:
+                            st.markdown(
+                                f"<div style='display:flex; align-items:center; margin-bottom:5px;'>"
+                                f"{cov_html}"
+                                f"<div style='min-width:0;'>"
+                                f"<div style='margin-bottom:2px;'>{badges_html}</div>"
+                                f"<div style='color:{C_TEXT_MAIN}; font-weight:700; font-size:13.5px; word-break:break-word;'>{t_title}</div>"
+                                f"<div style='color:{C_TEXT_DARK}; font-size:11.5px;'>{meta_line}</div>"
+                                f"</div></div>",
+                                unsafe_allow_html=True,
+                            )
+                            pb1, pb2, pb3, pb4 = st.columns([1.05, 0.7, 0.95, 1.4])
+                        else:
+                            c_pinfo, c_pact = st.columns([5.8, 4.2], vertical_alignment="center")
+                            with c_pinfo:
+                                st.markdown(
+                                    f"<div style='display:flex; align-items:center;'>"
+                                    f"{cov_html}"
+                                    f"<div style='min-width:0;'>"
+                                    f"<div style='margin-bottom:3px;'>{badges_html}</div>"
+                                    f"<div style='color:{C_TEXT_MAIN}; font-weight:700; font-size:14.5px;'>{t_title}</div>"
+                                    f"<div style='color:{C_TEXT_DARK}; font-size:12.5px;'>{meta_line}</div>"
+                                    f"</div></div>",
+                                    unsafe_allow_html=True,
+                                )
+                            with c_pact:
+                                pb1, pb2, pb3, pb4 = st.columns([1.05, 0.65, 1.0, 1.45])
+
+                        with pb1:
+                            if st.button("▶ Play", key=f"p_play_{p_key}", help="즉시 미리듣기 (DJ 풀 샘플 우선 · YouTube 풀버전 폴백)", use_container_width=True):
+                                direct_prev = tr.get("preview_url")
+                                if direct_prev:
+                                    st.session_state.pool_active_preview = p_key
+                                    st.session_state.pool_preview_url = direct_prev
+                                    st.session_state.pool_preview_mime = "audio/mpeg"
+                                    st.rerun(scope="fragment")
+                                else:
+                                    with st.spinner("미리듣기 연결 중..."):
+                                        p_data, p_mime = resolve_ai_preview_stream(t_title)
+                                        if p_data:
+                                            st.session_state.pool_active_preview = p_key
+                                            st.session_state.pool_preview_url = p_data
+                                            st.session_state.pool_preview_mime = p_mime
+                                            st.rerun(scope="fragment")
+                                        else:
+                                            st.warning("미리듣기 스트림을 찾지 못했습니다.")
+                        with pb2:
+                            ready_art_map = st.session_state.setdefault("ready_art_downloads", {})
+                            if p_key in ready_art_map:
+                                a_info = ready_art_map[p_key]
+                                st.download_button(
+                                    label="🖼️",
+                                    data=a_info["bytes"],
+                                    file_name=a_info["filename"],
+                                    mime="image/jpeg",
+                                    key=f"p_save_art_{p_key}",
+                                    help="아트워크 이미지(.jpg) 기기에 저장",
+                                    use_container_width=True,
+                                )
+                            else:
+                                if st.button("🖼️", key=f"p_art_{p_key}", help="고화질 아트워크(.jpg) 단독 저장", use_container_width=True):
+                                    with st.spinner("아트워크 검색 중..."):
+                                        art_b = _fetch_cover_art_bytes(t_title, {"title": t_title}, fallback_thumb_url=cov_u)
+                                        if art_b:
+                                            if IS_DESKTOP and st.session_state.get("desktop_direct_save", True):
+                                                saved_art = _save_standalone_artwork_to_folder(
+                                                    art_b, t_title, st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
+                                                )
+                                                st.session_state.pool_dl_status[p_key] = f"🖼️ 아트워크 저장 완료: {os.path.basename(saved_art)}"
+                                            else:
+                                                safe_art = re.sub(r'[\\*?:"<>|/]', "", str(t_title or "artwork")).strip() or "artwork"
+                                                ready_art_map[p_key] = {"bytes": art_b, "filename": f"{safe_art}.jpg"}
+                                                st.session_state.pool_dl_status[p_key] = "🖼️ 아트워크 준비 완료! 위 [🖼️] 버튼을 눌러 저장하세요"
+                                        else:
+                                            st.session_state.pool_dl_status[p_key] = "⚠️ 아트워크 이미지를 찾지 못했습니다."
+                                        st.rerun(scope="fragment")
+                        with pb3:
+                            if st.button("🔎 후보", key=f"p_cands_{p_key}", help="YouTube/SoundCloud에서 원하는 리믹스·버전 직접 선택", use_container_width=True):
+                                st.session_state.pending_search_query = t_title
+                                st.rerun(scope="fragment")
+                        with pb4:
+                            active_f = st.session_state.active_format
+                            if p_key in st.session_state.get("ready_downloads", {}):
+                                f_info = st.session_state.ready_downloads[p_key]
+                                st.download_button(
+                                    label=f"💾 저장 ({active_f})",
+                                    data=f_info["bytes"],
+                                    file_name=f_info["filename"],
+                                    mime=f_info["mime"],
+                                    key=f"p_save_dl_{p_key}",
+                                    use_container_width=True,
+                                )
+                            else:
+                                if st.button(f"⬇ {active_f} 추출", key=f"p_dl_{p_key}", help=f"풀버전 자동 매칭 후 {active_f} + 아트워크 추출", use_container_width=True):
+                                    st.session_state[f"_trig_pool_dl_{p_key}"] = True
+
+                        pool_prog_slot = st.empty()
+                        if st.session_state.get(f"_trig_pool_dl_{p_key}"):
+                            st.session_state[f"_trig_pool_dl_{p_key}"] = False
+                            active_f = st.session_state.active_format
+                            target_codec = _format_to_codec(active_f)
+                            dl_prog = pool_prog_slot.progress(0.02, text="🔎 YouTube · SoundCloud 풀버전 자동 매칭 중...")
+                            try:
+                                best_cand = _find_best_full_audio_candidate(t_title)
+                                if not best_cand:
+                                    pool_prog_slot.empty()
+                                    st.session_state.pool_dl_status[p_key] = "⚠️ 자동 매칭 실패 — [🔎 후보] 버튼으로 직접 검색해보세요."
+                                    st.rerun(scope="fragment")
+                                clean_t, final_file_path, det, art_bytes = _extract_audio_with_progress(
+                                    best_cand["url"], target_codec, active_f, f"pool_{p_key}", st.session_state.local_dir, dl_prog
+                                )
+                                badge_html = _format_analysis_badge(det)
+                                if os.path.exists(final_file_path):
+                                    if IS_DESKTOP and st.session_state.get("desktop_direct_save", True):
+                                        saved_path = save_to_desktop_folder(
+                                            final_file_path, clean_t, target_codec,
+                                            st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
+                                        )
+                                        art_note = ""
+                                        if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                            if _save_artwork_next_to_audio(art_bytes, saved_path):
+                                                art_note = " + 🖼️JPG"
+                                        saved_name = os.path.basename(saved_path)
+                                        st.session_state.pool_dl_status[p_key] = (
+                                            f"✅ 폴더 저장 완료: {saved_name}{art_note} | {badge_html}" if badge_html else f"✅ 폴더 저장 완료: {saved_name}{art_note}"
+                                        )
+                                    else:
+                                        with open(final_file_path, "rb") as f_bytes:
+                                            file_bytes_data = f_bytes.read()
+                                        st.session_state.ready_downloads[p_key] = {
+                                            "bytes": file_bytes_data,
+                                            "filename": f"{clean_t}.{target_codec}",
+                                            "mime": _codec_to_mime(target_codec),
+                                        }
+                                        if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                            st.session_state.setdefault("ready_art_downloads", {})[p_key] = {
+                                                "bytes": art_bytes,
+                                                "filename": f"{clean_t}.jpg",
+                                            }
+                                        try: os.remove(final_file_path)
+                                        except Exception: pass
+                                        st.session_state.pool_dl_status[p_key] = (
+                                            f"✅ 준비 완료! 위 [💾 저장]을 누르세요 | {badge_html}" if badge_html else f"✅ 준비 완료: {clean_t}.{target_codec}"
+                                        )
+                                else:
+                                    st.session_state.pool_dl_status[p_key] = "⚠️ 추출된 파일을 찾을 수 없습니다."
+                                dl_prog.progress(1.0, text="✅ 완료!")
+                                pool_prog_slot.empty()
+                                st.rerun(scope="fragment")
+                            except Exception as ex:
+                                pool_prog_slot.empty()
+                                st.session_state.pool_dl_status[p_key] = f"⚠️ 추출 실패 (원인: {str(ex)})"
+                                st.rerun(scope="fragment")
+
+                        if p_key in st.session_state.pool_dl_status:
+                            s_text = st.session_state.pool_dl_status[p_key]
+                            c_code = C_SUCCESS if "완료" in s_text else C_DANGER
+                            st.markdown(f"<div style='color:{c_code}; font-size:13.5px; font-weight:700; margin-top:4px; text-align:right;'>{s_text}</div>", unsafe_allow_html=True)
+
+                        if st.session_state.get("pool_active_preview") == p_key and st.session_state.get("pool_preview_url"):
+                            if st.session_state.get("pool_preview_mime"):
+                                st.audio(st.session_state.pool_preview_url, format=st.session_state.pool_preview_mime, autoplay=True)
+                            else:
+                                st.audio(st.session_state.pool_preview_url, autoplay=True)
+
+                        if loc_idx < len(p_items) - 1:
+                            st.markdown(f"<hr style='margin:8px 0; border:none; border-top:1px solid {C_BORDER};'>", unsafe_allow_html=True)
+
+                if p_total_pages > 1:
+                    st.markdown(f"<br><div style='text-align:center; color:{C_TEXT_DARK}; font-weight:600; font-size:15px; margin-bottom:6px;'>SELECT PAGE</div>", unsafe_allow_html=True)
+                    p_cols = st.columns(min(p_total_pages, 10))
+                    for p_num in range(1, min(p_total_pages, 10) + 1):
+                        with p_cols[p_num - 1]:
+                            if st.button(f"• {p_num} •" if p_num == st.session_state.pool_page else f"{p_num}", key=f"pool_pg_{p_num}", use_container_width=True):
+                                if p_num != st.session_state.pool_page:
+                                    st.session_state.pool_page = p_num
+                                    st.rerun(scope="fragment")
+                return
+
             if IS_DESKTOP:
                 sc_form_col, sc_clip_col = st.columns(
                     [7.4, 2.6] if not split_mode else [6.4, 3.6],
