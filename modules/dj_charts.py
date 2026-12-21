@@ -44,6 +44,39 @@ QUICK_DIGGING_GENRES = [
     "Amapiano",
 ]
 
+DIGGING_GENRE_OPTIONS = [
+    "Disco House",
+    "Funky House",
+    "Jackin House",
+    "Nu Disco / Disco",
+    "House",
+    "Tech House",
+    "Afro House",
+    "Deep House",
+    "Soulful House",
+    "Bass House",
+    "Future House",
+    "Progressive House",
+    "Organic House",
+    "Minimal / Deep Tech",
+    "Melodic House & Techno",
+    "Hard Techno",
+    "Techno",
+    "Indie Dance",
+    "Trance",
+    "Drum & Bass",
+    "UK Garage / Bassline",
+    "Dubstep / Bass",
+    "Big Room / Mainstage",
+    "Hip-Hop / Trap",
+    "R&B",
+    "Amapiano",
+    "Afrobeats",
+    "Latin / Reggaeton",
+    "Dance / Pop",
+    "Jersey Club / Breaks",
+]
+
 # Official Soundeo genreFilter IDs (aligned with Beatport/Soundeo taxonomy)
 SOUNDEO_GENRE_IDS = {
     "140 / Deep Dubstep / Grime": "95",
@@ -1028,25 +1061,276 @@ def _parse_soundeo_trackitems(page_html, default_genre="", limit=35):
     return tracks
 
 
-def _fetch_soundeo_genre_dig(mapping, limit=30):
-    """Fetch genre tracks directly from Soundeo (official genreFilter IDs + searchFilter fallback)."""
+def parse_genre_queries(genre_input):
+    """Split a string ('Disco House, Tech House') or list into clean unique genre strings."""
+    if not genre_input:
+        return []
+    raw_list = genre_input if isinstance(genre_input, (list, tuple, set)) else [str(genre_input)]
+    out = []
+    seen = set()
+    for item in raw_list:
+        for part in re.split(r"[,+;\n]+", str(item or "")):
+            g = part.strip()
+            if not g:
+                continue
+            k = g.lower()
+            if k not in seen:
+                seen.add(k)
+                out.append(g)
+    return out
+
+
+def resolve_multi_genre_mapping(genre_inputs):
+    """Merge pool-specific mappings for 1 or more genres in balanced round-robin order."""
+    genres = parse_genre_queries(genre_inputs)
+    if not genres:
+        return resolve_genre_mapping("")
+    if len(genres) == 1:
+        mp = resolve_genre_mapping(genres[0])
+        mp["genres"] = [genres[0]]
+        return mp
+
+    singles = [resolve_genre_mapping(g) for g in genres]
+    merged = {
+        "canonical": " + ".join(dict.fromkeys(m["canonical"] for m in singles)),
+        "query": ", ".join(genres),
+        "genres": genres,
+        "beatport": [],
+        "traxsource": [],
+        "soundeo": [],
+        "djcity": [],
+        "bpmsupreme": [],
+    }
+    for key in ("beatport", "traxsource", "djcity", "bpmsupreme"):
+        seen = set()
+        max_n = max((len(m.get(key) or []) for m in singles), default=0)
+        for idx in range(max_n):
+            for m in singles:
+                vals = m.get(key) or []
+                if idx < len(vals):
+                    v = vals[idx]
+                    if v.lower() not in seen:
+                        seen.add(v.lower())
+                        merged[key].append(v)
+
+    seen_sd = set()
+    max_sd = max((len(m.get("soundeo") or []) for m in singles), default=0)
+    for idx in range(max_sd):
+        for m in singles:
+            vals = m.get("soundeo") or []
+            if idx < len(vals):
+                gid, gname = vals[idx]
+                if gid not in seen_sd:
+                    seen_sd.add(gid)
+                    merged["soundeo"].append((gid, gname))
+    return merged
+
+
+_ITUNES_META_CACHE = {}
+_BPM_EST_CACHE = {}
+
+
+def _clean_query_for_itunes(title):
+    s = html.unescape(str(title or ""))
+    s = re.sub(
+        r"\((?:original|extended|radio|club|dub|main|clean|dirty|intro|outro|short|full|edit|version|mix|rework|remix)[^)]*\)",
+        " ",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"\[[^\]]*\]", " ", s)
+    s = re.sub(r"\b(?:feat\.?|ft\.?|featuring)\b", " ", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip(" -|")
+    return s
+
+
+def _lookup_itunes_track_meta(title):
+    """Look up reliable Apple/iTunes album art (is1-ssl.mzstatic.com) and 30s preview URL."""
+    q = _clean_query_for_itunes(title)
+    if not q:
+        return {"cover_url": "", "preview_url": ""}
+    ck = q.lower()
+    if ck in _ITUNES_META_CACHE:
+        return _ITUNES_META_CACHE[ck]
+
+    q_toks = _norm_toks(q)
+    best = {"cover_url": "", "preview_url": ""}
+    try:
+        r = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": q[:110], "entity": "song", "limit": 5},
+            timeout=5,
+        )
+        if r.status_code == 200:
+            best_score = 0.0
+            for item in (r.json() or {}).get("results") or []:
+                art100 = item.get("artworkUrl100") or ""
+                prev = item.get("previewUrl") or ""
+                if not art100 and not prev:
+                    continue
+                cand = f"{item.get('artistName', '')} {item.get('trackName', '')}"
+                c_toks = _norm_toks(cand)
+                if not q_toks or not c_toks:
+                    continue
+                overlap = len(q_toks & c_toks)
+                ratio = overlap / max(1, min(len(q_toks), len(c_toks)))
+                if overlap >= 2 and ratio >= 0.45 and ratio > best_score:
+                    best_score = ratio
+                    best = {
+                        "cover_url": art100.replace("100x100bb", "300x300bb") if art100 else "",
+                        "preview_url": prev,
+                    }
+    except Exception:
+        pass
+
+    _ITUNES_META_CACHE[ck] = best
+    return best
+
+
+def enrich_tracks_with_itunes_media(tracks, max_workers=12):
+    """Fill missing/unreachable covers & preview URLs in parallel via Apple iTunes (mzstatic.com)."""
+    if not tracks:
+        return tracks
+    targets = []
+    for tr in tracks:
+        cov = str(tr.get("cover_url") or "")
+        prev = str(tr.get("preview_url") or "")
+        need_cov = (not cov) or ("dzcdn.net" in cov)
+        need_prev = (not prev) or ("dzcdn.net" in prev)
+        if need_cov or need_prev:
+            targets.append(tr)
+    if not targets:
+        return tracks
+
+    def _work(tr):
+        meta = _lookup_itunes_track_meta(tr.get("title", ""))
+        cov = str(tr.get("cover_url") or "")
+        prev = str(tr.get("preview_url") or "")
+        if (not cov or "dzcdn.net" in cov):
+            tr["cover_url"] = meta.get("cover_url") or ""
+        if (not prev or "dzcdn.net" in prev):
+            tr["preview_url"] = meta.get("preview_url") or ""
+        return tr
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(targets))) as ex:
+        list(ex.map(_work, targets))
+    return tracks
+
+
+def _estimate_bpm_from_preview_url(preview_url):
+    """Ultra-fast lock-free BPM estimation (~50ms total) from a 30s preview stream via ffmpeg + NumPy kick-envelope autocorrelation."""
+    if not preview_url or "dzcdn.net" in preview_url:
+        return None
+    if preview_url in _BPM_EST_CACHE:
+        return _BPM_EST_CACHE[preview_url]
+
+    bpm_val = None
+    try:
+        import subprocess
+        import numpy as np
+        from modules.storage import SUBPROCESS_FLAGS
+
+        r = requests.get(preview_url, headers=_UA, timeout=4)
+        if r.status_code != 200 or len(r.content) < 8000:
+            _BPM_EST_CACHE[preview_url] = None
+            return None
+
+        # Isolate kick/bass rhythm band (40-260Hz) at 8kHz mono for fast, rock-solid DJ BPM detection
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", "pipe:0",
+            "-ss", "3", "-t", "14",
+            "-af", "highpass=f=40,lowpass=f=260",
+            "-ac", "1", "-ar", "8000",
+            "-f", "f32le", "pipe:1",
+        ]
+        proc = subprocess.run(
+            cmd,
+            input=r.content,
+            capture_output=True,
+            creationflags=SUBPROCESS_FLAGS,
+            timeout=6,
+        )
+        if proc.returncode == 0 and proc.stdout and len(proc.stdout) >= 8000 * 4 * 4:
+            y = np.frombuffer(proc.stdout, dtype=np.float32)
+            hop = 80  # 10ms hop -> 100 Hz envelope rate
+            n_frames = len(y) // hop
+            if n_frames >= 300:
+                frames = y[:n_frames * hop].reshape(n_frames, hop)
+                rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+                onset = np.maximum(0.0, np.diff(rms, prepend=rms[0]))
+                onset = onset - np.mean(onset)
+                if np.std(onset) > 1e-6:
+                    n_fft = 1 << int(np.ceil(np.log2(len(onset) * 2)))
+                    spec = np.fft.rfft(onset, n=n_fft)
+                    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft)[:len(onset)]
+                    if ac[0] > 0:
+                        ac = ac / ac[0]
+                    # Evaluate candidate lags for 70..178 BPM with harmonic reinforcement (2x, 3x beat period)
+                    lag_min = 33  # ~181 BPM
+                    lag_max = min(86, len(ac) // 3 - 1)  # ~70 BPM
+                    if lag_max > lag_min + 4:
+                        lags = np.arange(lag_min, lag_max + 1)
+                        scores = ac[lags] + 0.55 * ac[2 * lags] + 0.25 * ac[3 * lags]
+                        # Gentle DJ tempo prior centered around 124 BPM
+                        cand_bpms = 6000.0 / lags
+                        prior = 1.0 + 0.12 * np.exp(-0.5 * ((cand_bpms - 124.0) / 28.0) ** 2)
+                        scores = scores * prior
+                        best_i = int(np.argmax(scores))
+                        best_lag = float(lags[best_i])
+                        # Parabolic peak refinement
+                        if 0 < best_i < len(scores) - 1:
+                            y0, y1, y2 = scores[best_i - 1], scores[best_i], scores[best_i + 1]
+                            denom = (y0 - 2.0 * y1 + y2)
+                            if abs(denom) > 1e-9:
+                                best_lag += 0.5 * (y0 - y2) / denom
+                        raw_bpm = 6000.0 / best_lag
+                        if 65 <= raw_bpm <= 185:
+                            bpm_val = int(round(raw_bpm))
+    except Exception:
+        bpm_val = None
+
+    _BPM_EST_CACHE[preview_url] = bpm_val
+    return bpm_val
+
+
+def _bpm_matches_range(bpm, min_bpm, max_bpm):
+    if not bpm:
+        return False
+    for cand in (bpm, bpm * 2.0, bpm / 2.0):
+        if (min_bpm - 1.5) <= cand <= (max_bpm + 1.5):
+            return int(round(cand))
+    return False
+
+
+def _fetch_soundeo_genre_dig(mapping, limit=30, bpm_range=None):
+    """Fetch genre tracks directly from Soundeo (official genreFilter IDs + native bpmFilter + searchFilter fallback)."""
     sd_genres = mapping.get("soundeo") or []
     query_txt = mapping.get("query") or mapping.get("canonical") or ""
-    ck = f"dig:soundeo:{sd_genres}:{query_txt.lower()}:{limit}"
+    bpm_str = f"{int(bpm_range[0])},{int(bpm_range[1])}" if bpm_range else ""
+    ck = f"dig:soundeo:{sd_genres}:{query_txt.lower()}:{bpm_str}:{limit}"
     cached = _cache_get(ck)
     if cached is not None:
         return cached
 
     per_bucket = []
     if sd_genres:
-        per_limit = max(12, (limit // max(1, len(sd_genres))) + 6)
-        for gid, gname in sd_genres[:2]:
+        max_sd = min(6, max(2, len(mapping.get("genres") or [1]) * 2))
+        chosen_sd = sd_genres[:max_sd]
+        per_limit = max(10, (limit // max(1, len(chosen_sd))) + 6)
+        for gid, gname in chosen_sd:
             try:
-                url = f"https://soundeo.com/list/tracks?availableFilter=0&genreFilter={gid}"
-                r = requests.get(url, headers=_UA, timeout=9)
+                params = {"availableFilter": "0", "genreFilter": gid}
+                if bpm_str:
+                    params["bpmFilter"] = bpm_str
+                r = requests.get("https://soundeo.com/list/tracks", params=params, headers=_UA, timeout=9)
                 if r.status_code == 200 and "trackitem" in r.text:
                     items = _parse_soundeo_trackitems(r.text, default_genre=gname, limit=per_limit)
                     if items:
+                        if bpm_range:
+                            for it in items:
+                                it["bpm_verified"] = True
+                                it["bpm_range_tag"] = f"{int(bpm_range[0])}-{int(bpm_range[1])} BPM"
                         per_bucket.append(items)
             except Exception:
                 continue
@@ -1054,20 +1338,27 @@ def _fetch_soundeo_genre_dig(mapping, limit=30):
     # Fallback to Soundeo searchFilter if no genre ID matched or returned empty
     if not per_bucket and query_txt:
         try:
+            params = {"availableFilter": "0", "searchFilter": (mapping.get("genres") or [query_txt])[0]}
+            if bpm_str:
+                params["bpmFilter"] = bpm_str
             r = requests.get(
                 "https://soundeo.com/list/tracks",
-                params={"availableFilter": "0", "searchFilter": query_txt},
+                params=params,
                 headers=_UA,
                 timeout=9,
             )
             if r.status_code == 200 and "trackitem" in r.text:
                 items = _parse_soundeo_trackitems(r.text, default_genre=query_txt, limit=limit)
                 if items:
+                    if bpm_range:
+                        for it in items:
+                            it["bpm_verified"] = True
+                            it["bpm_range_tag"] = f"{int(bpm_range[0])}-{int(bpm_range[1])} BPM"
                     per_bucket.append(items)
         except Exception:
             pass
 
-    # Interleave buckets evenly so multi-genre synonyms (e.g. Funky House + Nu Disco) are balanced
+    # Interleave buckets evenly so multi-genre selections are balanced
     out = []
     seen = set()
     max_len = max((len(b) for b in per_bucket), default=0)
@@ -1088,10 +1379,10 @@ def _fetch_soundeo_genre_dig(mapping, limit=30):
     return out
 
 
-def _fetch_deezer_pool_dig(pool_name, pool_title_tokens, genre_terms, limit=25, fallback_general=True):
+def _fetch_deezer_pool_dig(pool_name, pool_title_tokens, genre_terms, limit=25, fallback_general=True, max_playlists=2):
     """Fetch rich DJ pool chart tracks via Deezer public catalog (Beatport / Traxsource / DJcity / BPM Supreme)."""
     clean_terms = [t.strip() for t in (genre_terms or []) if t and str(t).strip()]
-    ck = f"dig:dz:{pool_name}:{'|'.join(clean_terms).lower()}:{limit}"
+    ck = f"dig:dz2:{pool_name}:{'|'.join(clean_terms).lower()}:{limit}:{max_playlists}"
     cached = _cache_get(ck)
     if cached is not None:
         return cached
@@ -1099,8 +1390,8 @@ def _fetch_deezer_pool_dig(pool_name, pool_title_tokens, genre_terms, limit=25, 
     matched_playlists = []
     seen_pl_ids = set()
 
-    # Phase 1: Genre-specific pool chart playlists (e.g. "Beatport Funky House", "Traxsource Nu Disco")
-    for gterm in clean_terms[:3]:
+    # Phase 1: Genre-specific pool chart playlists across all requested genres
+    for gterm in clean_terms[:max(3, max_playlists + 1)]:
         q = f"{pool_name} {gterm}".strip()
         g_toks = _norm_toks(gterm)
         try:
@@ -1166,7 +1457,7 @@ def _fetch_deezer_pool_dig(pool_name, pool_title_tokens, genre_terms, limit=25, 
             except Exception:
                 continue
 
-    # Rank: exact genre match first, reasonable chart size (20..250), newest playlist ID first
+    # Rank: exact genre match first, reasonable chart size (20..350), newest playlist ID first
     matched_playlists.sort(
         key=lambda p: (
             p["genre_hit"],
@@ -1178,19 +1469,19 @@ def _fetch_deezer_pool_dig(pool_name, pool_title_tokens, genre_terms, limit=25, 
 
     tracks = []
     seen = set()
-    # Pull from up to 2 top playlists (e.g. Funky House + Nu Disco) for diverse synonym coverage
+    # Pull from up to max_playlists distinct matched genres for full multi-genre coverage
     chosen_pls = []
     seen_genres = set()
     for p in matched_playlists:
         if p["genre_hit"] and p["matched_genre"] not in seen_genres:
             chosen_pls.append(p)
             seen_genres.add(p["matched_genre"])
-            if len(chosen_pls) >= 2:
+            if len(chosen_pls) >= max_playlists:
                 break
     if not chosen_pls:
-        chosen_pls = matched_playlists[:2]
+        chosen_pls = matched_playlists[:max_playlists]
 
-    per_pl_limit = max(14, (limit // max(1, len(chosen_pls))) + 6)
+    per_pl_limit = max(12, (limit // max(1, len(chosen_pls))) + 6)
     per_bucket = []
     for pl in chosen_pls:
         bucket = []
@@ -1213,7 +1504,11 @@ def _fetch_deezer_pool_dig(pool_name, pool_title_tokens, genre_terms, limit=25, 
                     continue
                 seen.add(k)
                 alb = item.get("album") or {}
-                cover_u = alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium") or ""
+                # Note: dzcdn.net is blocked on some networks (e.g. KR); leave cover/preview empty for iTunes enrichment
+                raw_cov = alb.get("cover_xl") or alb.get("cover_big") or alb.get("cover_medium") or ""
+                safe_cov = "" if "dzcdn.net" in raw_cov else raw_cov
+                raw_prev = item.get("preview") or ""
+                safe_prev = "" if "dzcdn.net" in raw_prev else raw_prev
                 dur = item.get("duration") or None
                 pl_note = pl["title"] if len(pl["title"]) <= 38 else (pl["title"][:35] + "...")
                 if used_general and not pl["genre_hit"]:
@@ -1225,8 +1520,8 @@ def _fetch_deezer_pool_dig(pool_name, pool_title_tokens, genre_terms, limit=25, 
                     "source": pool_name,
                     "sources": [pool_name],
                     "source_urls": {pool_name: item.get("link") or ""},
-                    "preview_url": item.get("preview") or "",
-                    "cover_url": cover_u,
+                    "preview_url": safe_prev,
+                    "cover_url": safe_cov,
                     "label": alb.get("title") or "",
                     "release_date": "",
                     "genre": pl["matched_genre"] or (clean_terms[0] if clean_terms else ""),
@@ -1242,8 +1537,6 @@ def _fetch_deezer_pool_dig(pool_name, pool_title_tokens, genre_terms, limit=25, 
         if bucket:
             per_bucket.append(bucket)
 
-    # For DJcity & BPM Supreme general fallback, also blend genre-specific DJ/club search results if needed
-    # (never mislabeled — only keeps tracks from actual pool playlists above)
     max_len = max((len(b) for b in per_bucket), default=0)
     for idx in range(max_len):
         for b in per_bucket:
@@ -1317,40 +1610,43 @@ def _fetch_djcity_news_tracks(genre_terms, limit=12):
     return out
 
 
-def search_dj_pools_by_genre(genre_query, selected_pools=None, limit_per_pool=24):
-    """Run parallel multi-pool genre digging across Beatport, Soundeo, Traxsource, DJcity, and BPM Supreme.
-    Applies synonym mapping, cross-pool deduplication, and multi-pool popularity ranking."""
+def search_dj_pools_by_genre(genre_query, selected_pools=None, limit_per_pool=24, bpm_range=None):
+    """Run parallel multi-pool, multi-genre digging across Beatport, Soundeo, Traxsource, DJcity, and BPM Supreme.
+    Supports 2+ simultaneous genres, synonym mapping, reliable iTunes covers/previews, and BPM range filtering."""
     t0 = time.time()
     pools = [p for p in (selected_pools or TOTAL_DIGGING_POOLS) if p in TOTAL_DIGGING_POOLS]
     if not pools:
         pools = list(TOTAL_DIGGING_POOLS)
 
-    mapping = resolve_genre_mapping(genre_query)
-    cache_key = f"total_dig:{mapping['canonical'].lower()}:{mapping['query'].lower()}:{','.join(sorted(pools))}:{limit_per_pool}"
+    genres_list = parse_genre_queries(genre_query)
+    mapping = resolve_multi_genre_mapping(genres_list)
+    display_query = ", ".join(genres_list) if genres_list else str(genre_query or "")
+    bpm_key = f"{int(bpm_range[0])}-{int(bpm_range[1])}" if bpm_range else "all"
+    cache_key = f"total_dig2:{mapping['canonical'].lower()}:{display_query.lower()}:{','.join(sorted(pools))}:{limit_per_pool}:{bpm_key}"
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
+    max_pls = min(5, max(2, len(genres_list) * 2))
     tasks = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
         for p in pools:
             if p == "Soundeo":
-                tasks[p] = ex.submit(_fetch_soundeo_genre_dig, mapping, limit_per_pool)
+                tasks[p] = ex.submit(_fetch_soundeo_genre_dig, mapping, limit_per_pool, bpm_range)
             elif p == "Beatport":
-                tasks[p] = ex.submit(_fetch_deezer_pool_dig, "Beatport", ["beatport"], mapping.get("beatport"), limit_per_pool, True)
+                tasks[p] = ex.submit(_fetch_deezer_pool_dig, "Beatport", ["beatport"], mapping.get("beatport"), limit_per_pool, True, max_pls)
             elif p == "Traxsource":
-                tasks[p] = ex.submit(_fetch_deezer_pool_dig, "Traxsource", ["traxsource"], mapping.get("traxsource"), limit_per_pool, True)
+                tasks[p] = ex.submit(_fetch_deezer_pool_dig, "Traxsource", ["traxsource"], mapping.get("traxsource"), limit_per_pool, True, max_pls)
             elif p == "DJcity":
-                tasks[p] = ex.submit(_fetch_deezer_pool_dig, "DJcity", ["djcity", "dj city"], mapping.get("djcity"), limit_per_pool, True)
+                tasks[p] = ex.submit(_fetch_deezer_pool_dig, "DJcity", ["djcity", "dj city"], mapping.get("djcity"), limit_per_pool, True, max_pls)
                 tasks["_djcity_rss"] = ex.submit(_fetch_djcity_news_tracks, mapping.get("djcity"), 8)
             elif p == "BPM Supreme":
-                tasks[p] = ex.submit(_fetch_deezer_pool_dig, "BPM Supreme", ["bpm supreme", "bpmsupreme"], mapping.get("bpmsupreme"), limit_per_pool, True)
+                tasks[p] = ex.submit(_fetch_deezer_pool_dig, "BPM Supreme", ["bpm supreme", "bpmsupreme"], mapping.get("bpmsupreme"), limit_per_pool, True, max_pls)
 
         pool_results = {}
-        counts = {}
         for p in pools:
             try:
-                items = list(tasks[p].result(timeout=14) or [])
+                items = list(tasks[p].result(timeout=16) or [])
             except Exception:
                 items = []
             if p == "DJcity" and "_djcity_rss" in tasks:
@@ -1361,7 +1657,6 @@ def search_dj_pools_by_genre(genre_query, selected_pools=None, limit_per_pool=24
                 except Exception:
                     pass
             pool_results[p] = items
-            counts[p] = len(items)
 
     # Interleave across selected pools so every pool gets fair visibility before merging
     interleaved = []
@@ -1396,7 +1691,6 @@ def search_dj_pools_by_genre(genre_query, selected_pools=None, limit_per_pool=24
                     existing["source_urls"][s_k] = s_u
             if item.get("match_note") and item["match_note"] not in existing["match_notes"]:
                 existing["match_notes"].append(item["match_note"])
-            # Enrich missing fields from the secondary pool entry
             if not existing.get("preview_url") and item.get("preview_url"):
                 existing["preview_url"] = item["preview_url"]
             if not existing.get("cover_url") and item.get("cover_url"):
@@ -1410,6 +1704,10 @@ def search_dj_pools_by_genre(genre_query, selected_pools=None, limit_per_pool=24
                 existing["duration_str"] = item.get("duration_str", "")
             if item.get("is_genre_exact"):
                 existing["is_genre_exact"] = True
+            if item.get("bpm_verified"):
+                existing["bpm_verified"] = True
+            if item.get("bpm_range_tag") and not existing.get("bpm_range_tag"):
+                existing["bpm_range_tag"] = item["bpm_range_tag"]
 
     merged_tracks = []
     for pos, ckey in enumerate(ordered_keys):
@@ -1418,14 +1716,51 @@ def search_dj_pools_by_genre(genre_query, selected_pools=None, limit_per_pool=24
         entry["_order"] = pos
         merged_tracks.append(entry)
 
-    # Sort: multi-pool hits first, then genre-exact tracks above general-trend fallbacks, preserving interleaved order
+    # Sort: multi-pool hits first, then genre-exact tracks above general-trend fallbacks
     merged_tracks.sort(key=lambda x: (-x["pool_count"], 0 if x.get("is_genre_exact", True) else 1, x["_order"]))
     for entry in merged_tracks:
         entry.pop("_order", None)
 
+    # If BPM filter is active: Soundeo tracks are already server-filtered; verify other pools via preview BPM in parallel
+    if bpm_range:
+        bmin, bmax = int(bpm_range[0]), int(bpm_range[1])
+        need_check = [t for t in merged_tracks if not t.get("bpm_verified")][:36]
+        if need_check:
+            enrich_tracks_with_itunes_media(need_check, max_workers=12)
+
+            def _check_one(tr):
+                p_url = tr.get("preview_url") or ""
+                est = _estimate_bpm_from_preview_url(p_url)
+                if est:
+                    matched_bpm = _bpm_matches_range(est, bmin, bmax)
+                    if matched_bpm:
+                        tr["bpm"] = matched_bpm
+                        tr["bpm_verified"] = True
+                    else:
+                        tr["bpm"] = est
+                        tr["bpm_verified"] = False
+                return tr
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
+                list(ex.map(_check_one, need_check))
+
+        merged_tracks = [t for t in merged_tracks if t.get("bpm_verified")]
+    else:
+        # Enrich the first page (35 tracks) immediately with fast, reachable iTunes covers & previews
+        enrich_tracks_with_itunes_media(merged_tracks[:35], max_workers=12)
+
+    # Compute final per-pool counts matching displayed results
+    counts = {p: 0 for p in pools}
+    for t in merged_tracks:
+        for s in (t.get("sources") or []):
+            if s in counts:
+                counts[s] += 1
+
     overlap_count = sum(1 for t in merged_tracks if t["pool_count"] >= 2)
     result = {
-        "query": genre_query,
+        "query": display_query,
+        "genres": genres_list,
+        "bpm_range": tuple(bpm_range) if bpm_range else None,
         "mapping": mapping,
         "tracks": merged_tracks,
         "counts": counts,

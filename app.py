@@ -61,11 +61,14 @@ from modules.mixset_builder import build_dj_mixset_mp3
 from modules.dj_charts import (
     ALL_DJ_GENRES,
     AVAILABLE_CHART_SOURCES,
+    DIGGING_GENRE_OPTIONS,
     QUICK_DIGGING_GENRES,
     TOTAL_DIGGING_POOLS,
     enforce_must_include_tracks,
+    enrich_tracks_with_itunes_media,
     extract_query_from_dj_pool_url,
     gather_live_dj_charts,
+    parse_genre_queries,
     parse_must_include_tracks,
     resolve_target_track_count,
     search_dj_pools_by_genre,
@@ -85,7 +88,7 @@ try:
 except Exception:
     ensure_embedded_mobile_server = None
 
-APP_VERSION = "2.9.5"
+APP_VERSION = "2.9.6"
 
 # 콘솔 경고문 숨김 처리
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -603,23 +606,7 @@ def _fetch_cover_art_bytes(clean_title, i_dict=None, fallback_thumb_url=""):
             return False
         return len(q_toks & _track_match_tokens(cand_text)) / max(1, len(q_toks)) >= 0.6
 
-    # 1. Deezer official album cover (1000x1000)
-    if q:
-        try:
-            r = requests.get("https://api.deezer.com/search", params={"q": q, "limit": 5}, timeout=5)
-            if r.status_code == 200:
-                for item in r.json().get("data", []):
-                    cand = f"{(item.get('artist') or {}).get('name', '')} {item.get('title', '')}"
-                    cover_url = (item.get("album") or {}).get("cover_xl") or (item.get("album") or {}).get("cover_big")
-                    if cover_url and _good_match(cand):
-                        cr = requests.get(cover_url, timeout=8)
-                        if cr.status_code == 200 and len(cr.content) > 5000:
-                            raw_bytes = cr.content
-                        break
-        except Exception:
-            pass
-
-    # 2. iTunes official artwork (1000x1000)
+    # 1. iTunes official artwork first (1000x1000, mzstatic.com — fast & globally reachable)
     if raw_bytes is None and q:
         try:
             r = requests.get("https://itunes.apple.com/search", params={"term": q, "entity": "song", "limit": 5}, timeout=5)
@@ -628,7 +615,23 @@ def _fetch_cover_art_bytes(clean_title, i_dict=None, fallback_thumb_url=""):
                     cand = f"{item.get('artistName', '')} {item.get('trackName', '')}"
                     art = item.get("artworkUrl100")
                     if art and _good_match(cand):
-                        cr = requests.get(art.replace("100x100bb", "1000x1000bb"), timeout=8)
+                        cr = requests.get(art.replace("100x100bb", "1000x1000bb"), timeout=6)
+                        if cr.status_code == 200 and len(cr.content) > 5000:
+                            raw_bytes = cr.content
+                        break
+        except Exception:
+            pass
+
+    # 2. Deezer official album cover fallback (skip fast if dzcdn times out)
+    if raw_bytes is None and q:
+        try:
+            r = requests.get("https://api.deezer.com/search", params={"q": q, "limit": 5}, timeout=4)
+            if r.status_code == 200:
+                for item in r.json().get("data", []):
+                    cand = f"{(item.get('artist') or {}).get('name', '')} {item.get('title', '')}"
+                    cover_url = (item.get("album") or {}).get("cover_xl") or (item.get("album") or {}).get("cover_big")
+                    if cover_url and _good_match(cand):
+                        cr = requests.get(cover_url, timeout=3)
                         if cr.status_code == 200 and len(cr.content) > 5000:
                             raw_bytes = cr.content
                         break
@@ -1366,6 +1369,9 @@ if 'search_query' not in st.session_state: st.session_state.search_query = ""
 if 'search_results' not in st.session_state: st.session_state.search_results = []
 if 'search_mode' not in st.session_state: st.session_state.search_mode = "track"
 if 'pool_genre_query' not in st.session_state: st.session_state.pool_genre_query = ""
+if 'pool_selected_genres' not in st.session_state: st.session_state.pool_selected_genres = []
+if 'pool_use_bpm' not in st.session_state: st.session_state.pool_use_bpm = False
+if 'pool_bpm_range' not in st.session_state: st.session_state.pool_bpm_range = (118, 130)
 if 'pool_selected_sources' not in st.session_state: st.session_state.pool_selected_sources = list(TOTAL_DIGGING_POOLS)
 if 'pool_search_result' not in st.session_state: st.session_state.pool_search_result = None
 if 'pool_filter_source' not in st.session_state: st.session_state.pool_filter_source = "전체"
@@ -2867,85 +2873,147 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     st.rerun(scope="fragment")
 
             # ========================================================
-            # 🎛️ 모드 B: 장르 통합 검색 (DJ 풀 Total Digging)
+            # 🎛️ 모드 B: 장르 통합 검색 (DJ 풀 Total Digging — 다중 장르 + BPM 필터)
             # ========================================================
             if is_pool_mode:
-                if "pending_pool_genre" in st.session_state:
-                    _pg_val = st.session_state.pop("pending_pool_genre")
-                    st.session_state.pool_genre_input = _pg_val
-                    st.session_state.pool_genre_query = _pg_val
-                    st.session_state._trigger_pool_dig = True
+                if "pending_pool_genres_sync" in st.session_state:
+                    _sync_gs = st.session_state.pop("pending_pool_genres_sync")
+                    st.session_state.pool_selected_genres = list(_sync_gs)
+                    st.session_state.pool_genres_multiselect = [g for g in _sync_gs if g in DIGGING_GENRE_OPTIONS]
 
+                # 1) 다중 장르 선택 + 자유 입력(쉼표로 2개 이상 입력 가능) + 통합 디깅 실행 버튼
                 with st.form(key="dj_pool_genre_form"):
                     fg_c1, fg_c2 = st.columns([7.8, 2.2] if not split_mode else [6.8, 3.2], vertical_alignment="center")
                     with fg_c1:
-                        pool_g_input = st.text_input(
-                            "DJ 장르 통합 검색",
+                        st.text_input(
+                            "직접 장르 입력 (쉼표로 여러 장르 동시 입력 가능)",
                             value=st.session_state.get("pool_genre_query", ""),
                             label_visibility="collapsed",
-                            placeholder="장르 입력 (예: Disco House, 디스코 하우스, Afro House, Tech House, Hip-Hop, Amapiano...)",
+                            placeholder="직접 입력 (쉼표로 2개 이상 가능 — 예: Disco House, Afro House 또는 디스코 하우스, 테크 하우스)",
                             autocomplete="off",
                             key="pool_genre_input",
                         )
                     with fg_c2:
                         pool_submit = st.form_submit_button("🎛️ 통합 디깅", type="primary", use_container_width=True)
 
-                sel_pools = st.multiselect(
-                    "검색 대상 DJ 풀",
-                    options=TOTAL_DIGGING_POOLS,
-                    default=st.session_state.get("pool_selected_sources", list(TOTAL_DIGGING_POOLS)),
-                    key="pool_sources_multiselect",
-                    label_visibility="collapsed",
-                    placeholder="검색할 DJ 풀 선택 (기본: 전체 5개 풀)",
-                )
-                st.session_state.pool_selected_sources = sel_pools or list(TOTAL_DIGGING_POOLS)
+                # 2) 다중 장르 드롭다운 + 검색 대상 DJ 풀 선택
+                sel_row1, sel_row2 = st.columns([5.2, 4.8] if not split_mode else [1, 1], gap="small")
+                with sel_row1:
+                    picked_multi_genres = st.multiselect(
+                        "다중 장르 선택 (2개 이상 동시 선택 가능)",
+                        options=DIGGING_GENRE_OPTIONS,
+                        default=[g for g in st.session_state.get("pool_selected_genres", []) if g in DIGGING_GENRE_OPTIONS],
+                        key="pool_genres_multiselect",
+                        placeholder="🎵 다중 장르 선택 (2개 이상 동시 선택 가능)...",
+                        label_visibility="collapsed",
+                    )
+                    # Preserve custom/alias quick chips alongside multiselect options
+                    _custom_only = [g for g in st.session_state.get("pool_selected_genres", []) if g not in DIGGING_GENRE_OPTIONS]
+                    st.session_state.pool_selected_genres = list(dict.fromkeys(list(picked_multi_genres) + _custom_only))
+                with sel_row2:
+                    sel_pools = st.multiselect(
+                        "검색 대상 DJ 풀",
+                        options=TOTAL_DIGGING_POOLS,
+                        default=st.session_state.get("pool_selected_sources", list(TOTAL_DIGGING_POOLS)),
+                        key="pool_sources_multiselect",
+                        label_visibility="collapsed",
+                        placeholder="검색할 DJ 풀 선택 (기본: 전체 5개 풀)",
+                    )
+                    st.session_state.pool_selected_sources = sel_pools or list(TOTAL_DIGGING_POOLS)
 
-                # 빠른 인기 장르 원클릭 버튼
-                q_per_row = 5 if not split_mode else 5
+                # 3) BPM 범위 검색 조건
+                bpm_c1, bpm_c2 = st.columns([2.6, 7.4] if not split_mode else [3.8, 6.2], vertical_alignment="center")
+                with bpm_c1:
+                    use_bpm_filter = st.toggle(
+                        "🎚️ BPM 조건 설정",
+                        value=st.session_state.get("pool_use_bpm", False),
+                        key="pool_use_bpm_toggle",
+                        help="켜면 선택한 BPM 범위의 트랙만 필터링합니다 (Soundeo 서버 필터 + 타 풀 미리듣기 고속 BPM 측정).",
+                    )
+                    st.session_state.pool_use_bpm = use_bpm_filter
+                with bpm_c2:
+                    bpm_range_val = st.slider(
+                        "BPM 범위",
+                        min_value=60,
+                        max_value=200,
+                        value=st.session_state.get("pool_bpm_range", (118, 130)),
+                        step=1,
+                        disabled=not use_bpm_filter,
+                        label_visibility="collapsed",
+                        key="pool_bpm_slider",
+                    )
+                    st.session_state.pool_bpm_range = bpm_range_val
+                    if use_bpm_filter:
+                        st.caption(f"🎚️ 검색 BPM 범위: **{bpm_range_val[0]} ~ {bpm_range_val[1]} BPM**")
+
+                # 4) 빠른 인기 장르 멀티 토글 버튼 (여러 개 클릭해 조합 가능!)
+                cur_sel_low = {g.lower() for g in st.session_state.get("pool_selected_genres", [])}
+                q_per_row = 5
                 for r_start in range(0, len(QUICK_DIGGING_GENRES), q_per_row):
                     row_genres = QUICK_DIGGING_GENRES[r_start:r_start + q_per_row]
                     q_cols = st.columns(len(row_genres), gap="small")
                     for qc, g_lbl in zip(q_cols, row_genres):
                         with qc:
-                            is_cur_g = st.session_state.get("pool_genre_query", "").strip().lower() == g_lbl.lower()
+                            # Map chip label to DIGGING_GENRE_OPTIONS canonical if present
+                            canon_lbl = next((opt for opt in DIGGING_GENRE_OPTIONS if opt.lower().startswith(g_lbl.lower())), g_lbl)
+                            is_on = (g_lbl.lower() in cur_sel_low) or (canon_lbl.lower() in cur_sel_low)
+                            btn_txt = f"✓ {g_lbl}" if is_on else g_lbl
                             if st.button(
-                                g_lbl,
-                                type="primary" if is_cur_g else "secondary",
+                                btn_txt,
+                                type="primary" if is_on else "secondary",
                                 key=f"quick_dig_g_{g_lbl}",
+                                help="클릭해 장르를 추가/해제 (2개 이상 동시 선택 후 [🎛️ 통합 디깅] 클릭!)",
                                 use_container_width=True,
                             ):
-                                st.session_state.pending_pool_genre = g_lbl
+                                next_list = [
+                                    g for g in st.session_state.get("pool_selected_genres", [])
+                                    if g.lower() not in (g_lbl.lower(), canon_lbl.lower())
+                                ]
+                                if not is_on:
+                                    next_list.append(canon_lbl)
+                                st.session_state.pending_pool_genres_sync = next_list
+                                # If user just selected their first single genre with empty text box, auto-dig right away;
+                                # if combining 2+ genres, also trigger dig immediately so results update live!
+                                if next_list:
+                                    st.session_state._trigger_pool_dig = True
                                 st.rerun(scope="fragment")
 
                 do_pool_dig = pool_submit or st.session_state.pop("_trigger_pool_dig", False)
                 if do_pool_dig:
-                    g_query = (st.session_state.get("pool_genre_input") or st.session_state.get("pool_genre_query") or "").strip()
-                    if g_query:
-                        st.session_state.pool_genre_query = g_query
+                    typed_raw = (st.session_state.get("pool_genre_input") or "").strip()
+                    st.session_state.pool_genre_query = typed_raw
+                    combined_genres = parse_genre_queries(
+                        list(st.session_state.get("pool_selected_genres", [])) + parse_genre_queries(typed_raw)
+                    )
+                    if combined_genres:
                         st.session_state.pool_page = 1
                         st.session_state.pool_filter_source = "전체"
                         st.session_state.pool_active_preview = None
                         st.session_state.pool_preview_url = None
                         st.session_state.pool_dl_status = {}
                         st.session_state.pool_inline_target = None
-                        with st.spinner(f"🎛️ '{g_query}' 장르를 {len(st.session_state.pool_selected_sources)}개 DJ 풀에서 병렬 통합 디깅 중..."):
+                        active_bpm = st.session_state.pool_bpm_range if st.session_state.get("pool_use_bpm") else None
+                        bpm_msg = f" · {active_bpm[0]}~{active_bpm[1]} BPM" if active_bpm else ""
+                        g_summary = ", ".join(combined_genres)
+                        with st.spinner(f"🎛️ [{g_summary}]{bpm_msg} 조건으로 {len(st.session_state.pool_selected_sources)}개 DJ 풀 병렬 통합 디깅 중..."):
                             st.session_state.pool_search_result = search_dj_pools_by_genre(
-                                g_query,
+                                combined_genres,
                                 selected_pools=st.session_state.pool_selected_sources,
                                 limit_per_pool=25,
+                                bpm_range=active_bpm,
                             )
                     else:
-                        st.warning("검색할 장르를 입력하거나 아래 인기 장르 버튼을 선택해주세요!")
+                        st.warning("검색할 장르를 1개 이상 선택하거나 직접 입력해주세요!")
 
                 res = st.session_state.get("pool_search_result")
                 if not res:
                     st.markdown(
                         f"<div style='margin-top:24px; padding:26px 22px; background:{C_BG_CARD}; "
                         f"border:1px solid {C_BORDER}; border-radius:12px; text-align:center;'>"
-                        f"<div style='font-size:17px; font-weight:800; color:{C_ACCENT}; margin-bottom:8px;'>🎛️ DJ 풀 장르 통합 검색 (Total Digging)</div>"
+                        f"<div style='font-size:17px; font-weight:800; color:{C_ACCENT}; margin-bottom:8px;'>🎛️ DJ 풀 다중 장르 · BPM 통합 검색 (Total Digging)</div>"
                         f"<div style='font-size:14px; color:{C_TEXT_SUB}; line-height:1.7;'>"
-                        f"<b>Beatport · Soundeo · Traxsource · DJcity · BPM Supreme</b>을 한 번에 병렬 조회합니다.<br>"
-                        f"예) <b>Disco House</b> 입력 시 Beatport(Funky House·Nu Disco), Traxsource(Jackin House·Nu Disco), Soundeo(Funky House·Nu Disco)로 자동 동의어 매핑 후 중복 인기곡을 최상단에 묶어 보여줍니다."
+                        f"<b>Beatport · Soundeo · Traxsource · DJcity · BPM Supreme</b>에서 <b>2개 이상 장르</b>와 <b>BPM 범위</b>를 동시에 검색합니다.<br>"
+                        f"아래 인기 장르 버튼을 여러 개 클릭하거나, 입력창에 <b>Disco House, Afro House</b>처럼 쉼표로 입력해 통합 디깅해보세요!"
                         f"</div></div>",
                         unsafe_allow_html=True,
                     )
@@ -2957,6 +3025,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                 all_pool_tracks = res.get("tracks") or []
                 overlap_cnt = res.get("overlap_count", 0)
                 elapsed_s = res.get("elapsed_sec", 0)
+                res_bpm = res.get("bpm_range")
 
                 map_parts = []
                 if "Beatport" in counts:
@@ -2972,11 +3041,12 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     map_parts.append(f"BPM Supreme({', '.join((mp.get('bpmsupreme') or [])[:2])})")
 
                 cnt_badges = " &nbsp;·&nbsp; ".join(f"<b>{p}</b> {c}곡" for p, c in counts.items())
+                bpm_banner_txt = f" · <span style='color:{C_ACCENT}; font-weight:800;'>🎚️ {res_bpm[0]}~{res_bpm[1]} BPM</span>" if res_bpm else ""
                 st.markdown(
                     f"<div style='margin:10px 0 8px 0; padding:10px 14px; background:{C_BG_CARD}; "
                     f"border:1px solid {C_BORDER}; border-left:3px solid {C_ACCENT}; border-radius:8px; font-size:12.5px; line-height:1.65;'>"
                     f"<div style='color:{C_TEXT_MAIN}; font-weight:700;'>"
-                    f"🎛️ <b>{res.get('query')}</b> 통합 결과: 총 <b>{len(all_pool_tracks)}곡</b> "
+                    f"🎛️ <b>{res.get('query')}</b>{bpm_banner_txt} 통합 결과: 총 <b>{len(all_pool_tracks)}곡</b> "
                     f"(<span style='color:{C_WARN}; font-weight:800;'>🔥 중복 인기 {overlap_cnt}곡</span> · ⏱ {elapsed_s}초) &nbsp;|&nbsp; {cnt_badges}"
                     f"</div>"
                     f"<div style='color:{C_TEXT_MUTED}; margin-top:3px;'>🎯 자동 동의어 매핑: {' · '.join(map_parts)}</div>"
@@ -3025,7 +3095,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
 
                 total_p = len(filtered_pool_tracks)
                 if total_p == 0:
-                    st.info("조건에 맞는 트랙이 없습니다. 다른 장르나 필터를 선택해보세요.")
+                    st.info("조건에 맞는 트랙이 없습니다. BPM 범위를 조금 넓히거나 다른 장르/필터를 선택해보세요.")
                     return
 
                 p_per_page = 30
@@ -3034,6 +3104,8 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     st.session_state.pool_page = p_total_pages
                 p_start = (st.session_state.pool_page - 1) * p_per_page
                 p_items = filtered_pool_tracks[p_start:p_start + p_per_page]
+                # Ensure every track on the visible page has reliable iTunes cover & preview (cached)
+                enrich_tracks_with_itunes_media(p_items, max_workers=12)
 
                 st.markdown(
                     f"<div class='bp-sec-head'><span>DJ POOL DIGGING</span> ({total_p} TRACKS) · [{st.session_state.active_format} MODE]</div>",
@@ -3046,14 +3118,41 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                         t_title = tr.get("title", "Unknown")
                         p_key = f"pool_{g_idx}_{abs(hash(t_title)) % 1000000}"
                         badges_html = _pool_badges_html(tr.get("sources"), tr.get("pool_count", 1))
+                        if tr.get("bpm"):
+                            badges_html += (
+                                f"<span style='display:inline-block; font-family:\"JetBrains Mono\",monospace; font-size:11px; font-weight:800; "
+                                f"color:{C_TEXT_MAIN}; background:{C_BG_SEC}; border:1px solid {C_BORDER}; "
+                                f"border-radius:4px; padding:1px 6px; margin-right:4px; vertical-align:middle;'>🎚️ {tr['bpm']} BPM</span>"
+                            )
+                        elif tr.get("bpm_range_tag"):
+                            badges_html += (
+                                f"<span style='display:inline-block; font-family:\"JetBrains Mono\",monospace; font-size:11px; font-weight:700; "
+                                f"color:{C_TEXT_SUB}; background:{C_BG_SEC}; border:1px solid {C_BORDER}; "
+                                f"border-radius:4px; padding:1px 6px; margin-right:4px; vertical-align:middle;'>🎚️ {tr['bpm_range_tag']}</span>"
+                            )
                         meta_bits = [b for b in [tr.get("label"), tr.get("genre"), tr.get("release_date"), tr.get("duration_str")] if b]
                         meta_line = " · ".join(meta_bits) if meta_bits else " · ".join(tr.get("match_notes") or [])
                         cov_u = tr.get("cover_url") or ""
-                        cov_html = (
-                            f"<img src='{cov_u}' style='width:42px; height:42px; border-radius:6px; object-fit:cover; "
-                            f"margin-right:10px; border:1px solid {C_BORDER}; flex-shrink:0;' />"
-                            if cov_u else ""
+                        if "dzcdn.net" in cov_u:
+                            cov_u = ""
+                        primary_src = (tr.get("sources") or ["Beatport"])[0]
+                        p_col = _POOL_BADGE_COLORS.get(primary_src, C_ACCENT)
+                        fallback_tile = (
+                            f"<div style='width:44px; height:44px; border-radius:7px; margin-right:10px; flex-shrink:0; "
+                            f"background:linear-gradient(135deg, {p_col}33, {C_BG_SEC}); border:1px solid {p_col}66; "
+                            f"display:flex; align-items:center; justify-content:center; font-size:18px;'>🎧</div>"
                         )
+                        if cov_u:
+                            cov_html = (
+                                f"<div style='width:44px; height:44px; border-radius:7px; margin-right:10px; flex-shrink:0; "
+                                f"background:linear-gradient(135deg, {p_col}33, {C_BG_SEC}); border:1px solid {C_BORDER}; "
+                                f"overflow:hidden; display:flex; align-items:center; justify-content:center; font-size:18px;'>"
+                                f"<img src='{cov_u}' referrerpolicy='no-referrer' "
+                                f"onerror=\"this.style.display='none'; this.parentNode.innerHTML='🎧';\" "
+                                f"style='width:44px; height:44px; object-fit:cover; display:block;' /></div>"
+                            )
+                        else:
+                            cov_html = fallback_tile
 
                         if split_mode:
                             st.markdown(

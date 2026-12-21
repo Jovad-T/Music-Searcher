@@ -15,8 +15,8 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Music Searcher")]
 [assembly: AssemblyProduct("Music Searcher")]
-[assembly: AssemblyVersion("2.9.5.0")]
-[assembly: AssemblyFileVersion("2.9.5.0")]
+[assembly: AssemblyVersion("2.9.6.0")]
+[assembly: AssemblyFileVersion("2.9.6.0")]
 
 namespace MusicSearcherLauncher
 {
