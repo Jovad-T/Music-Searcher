@@ -700,10 +700,21 @@ public static class WinSnap {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int X, int Y, int W, int H, bool repaint);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    private static bool IsBrowserPid(uint pid) {
+        try {
+            var p = System.Diagnostics.Process.GetProcessById((int)pid);
+            string n = (p.ProcessName ?? "").ToLowerInvariant();
+            return n == "msedge" || n == "chrome" || n == "brave" || n == "firefox" || n == "opera" || n == "vivaldi";
+        } catch { return false; }
+    }
     public static IntPtr FindByTitle(string needle) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, l) => {
             if (!IsWindowVisible(h)) return true;
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (!IsBrowserPid(pid)) return true;
             var sb = new StringBuilder(256);
             GetWindowText(h, sb, 256);
             if (sb.ToString().IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) {

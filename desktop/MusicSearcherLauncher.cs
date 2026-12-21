@@ -898,6 +898,23 @@ namespace MusicSearcherLauncher
             }
         }
 
+        private static bool IsBrowserProcess(uint pid)
+        {
+            try
+            {
+                using (var p = Process.GetProcessById((int)pid))
+                {
+                    string name = (p.ProcessName ?? "").ToLowerInvariant();
+                    return name == "msedge" || name == "chrome" || name == "brave"
+                        || name == "firefox" || name == "opera" || name == "vivaldi";
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static IntPtr FindMusicSearcherWindow(int port = 0)
         {
             IntPtr found = IntPtr.Zero;
@@ -911,6 +928,7 @@ namespace MusicSearcherLauncher
                 uint pid;
                 NativeMethods.GetWindowThreadProcessId(hWnd, out pid);
                 if (pid == myPid) return true;
+                if (!IsBrowserProcess(pid)) return true;
 
                 var sb = new StringBuilder(256);
                 NativeMethods.GetWindowText(hWnd, sb, sb.Capacity);
