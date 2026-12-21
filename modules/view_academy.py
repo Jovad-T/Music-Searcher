@@ -167,7 +167,6 @@ def _search_dj_tutorial_videos(query, limit=12):
         "retries": 3,
         "socket_timeout": 15,
         "source_address": "0.0.0.0",
-        "extractor_args": {"youtube": {"client": ["web", "ios", "android"]}},
     }
     videos = []
     try:

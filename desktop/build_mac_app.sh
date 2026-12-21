@@ -88,7 +88,7 @@ echo "==> Installing Python packages into bundled runtime..."
 "$PY_EXE" -m pip install --upgrade pip --no-cache-dir
 "$PY_EXE" -m pip install --no-cache-dir \
   streamlit \
-  yt-dlp \
+  "yt-dlp[default]" \
   librosa \
   numpy \
   onnxruntime \
@@ -98,7 +98,8 @@ echo "==> Installing Python packages into bundled runtime..."
   shazamio \
   nest-asyncio \
   soundfile \
-  Pillow
+  Pillow \
+  cryptography
 
 # Trim large test suites inside site-packages to keep DMG lean
 SITE_PKG="$("$PY_EXE" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")"

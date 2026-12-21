@@ -1,5 +1,5 @@
 streamlit
-yt-dlp @ git+https://github.com/yt-dlp/yt-dlp.git
+yt-dlp[default] @ git+https://github.com/yt-dlp/yt-dlp.git
 librosa
 numpy
 onnxruntime
@@ -10,3 +10,5 @@ google-generativeai
 shazamio
 nest-asyncio
 soundfile
+Pillow
+cryptography

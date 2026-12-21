@@ -34,8 +34,10 @@ if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
 from modules.storage import (
+    ALL_PUBLIC_SEARCH_SOURCES,
     CLOUD_TEMP_DIR,
     DEFAULT_DESKTOP_SAVE_DIR,
+    DEFAULT_SEARCH_SOURCES,
     IS_DESKTOP,
     SUBPROCESS_FLAGS,
     check_github_latest_release,
@@ -44,16 +46,36 @@ from modules.storage import (
     load_api_keys,
     load_chrome_bookmarks,
     load_desktop_settings,
+    load_source_secrets,
     normalize_browser_url,
     open_local_folder,
+    pick_local_file_dialog,
     pick_local_folder_dialog,
     read_clipboard_raw,
     read_clipboard_track_query,
     read_json_store,
     save_api_keys,
     save_desktop_settings,
+    save_source_secrets,
     save_to_desktop_folder,
     write_json_store,
+)
+from modules.download_sources import (
+    BROWSER_COOKIE_CHOICES,
+    PLATFORM_COLORS,
+    DeezerClient,
+    SlskdClient,
+    detect_platform_from_url,
+    download_direct_http_audio,
+    download_via_streamrip,
+    extract_ytdlp_resilient,
+    fetch_direct_url_multi,
+    find_ranked_candidates,
+    get_ytdlp_js_opts,
+    is_streamrip_available,
+    search_all_sources,
+    search_soundcloud,
+    search_youtube,
 )
 from modules.theme import get_theme_palette, inject_beatport_theme
 from modules.audio_tools import analyze_track_detailed, analyze_track_pro, get_compatible_keys
@@ -88,7 +110,7 @@ try:
 except Exception:
     ensure_embedded_mobile_server = None
 
-APP_VERSION = "2.9.6"
+APP_VERSION = "2.9.7"
 
 # 콘솔 경고문 숨김 처리
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -124,12 +146,51 @@ C_PURPLE = palette["PURPLE"]
 yt_icon = f'<svg height="15" width="20" viewBox="0 0 24 24" style="fill: {C_DANGER}; vertical-align: middle; margin-right: 6px;"><path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>'
 
 def _ytdlp_js_opts():
-    if shutil.which("node"):
-        return {
-            "js_runtimes": {"node": {}},
-            "remote_components": ["ejs:github"],
-        }
-    return {}
+    return get_ytdlp_js_opts()
+
+
+def _get_source_runtime_cfg():
+    sec = load_source_secrets()
+    return {
+        "yt_browser_cookies": st.session_state.get("yt_browser_cookies", ""),
+        "yt_cookies_file": st.session_state.get("yt_cookies_file", ""),
+        "yt_include_official": st.session_state.get("yt_include_official", True),
+        "search_sources": st.session_state.get("search_sources", list(DEFAULT_SEARCH_SOURCES)),
+        "slskd_enabled": st.session_state.get("slskd_enabled", False),
+        "slskd_url": st.session_state.get("slskd_url", "http://127.0.0.1:5030"),
+        "slskd_download_dir": st.session_state.get("slskd_download_dir", ""),
+        "slskd_api_key": sec.get("slskd_api_key", ""),
+        "slskd_username": sec.get("slskd_username", ""),
+        "slskd_password": sec.get("slskd_password", ""),
+        "deezer_enabled": st.session_state.get("deezer_enabled", False),
+        "deezer_arl": sec.get("deezer_arl", ""),
+        "streamrip_enabled": st.session_state.get("streamrip_enabled", False),
+    }
+
+
+def _platform_badge_html(platform, quality_hint=""):
+    plat = str(platform or "YouTube")
+    if plat == "YouTube":
+        icon_part = yt_icon
+    elif plat == "SoundCloud":
+        icon_part = f'<svg height="15" width="24" viewBox="0 0 24 24" style="fill: {C_WARN}; vertical-align: middle; margin-right: 6px;"><path d="M19.36 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.64-4.96z"/></svg>'
+    else:
+        col = PLATFORM_COLORS.get(plat, C_ACCENT)
+        txt_col = "#008A50" if (plat == "Soulseek" and st.session_state.app_theme == "Light") else col
+        icon_part = (
+            f"<span style='display:inline-block; font-size:10.5px; font-weight:800; "
+            f"color:{txt_col}; background:{col}1E; border:1px solid {col}66; "
+            f"border-radius:4px; padding:1px 6px; margin-right:6px; vertical-align:middle;'>{plat}</span>"
+        )
+    q_part = ""
+    if quality_hint:
+        q_part = (
+            f" <span style='display:inline-block; font-size:10.5px; font-weight:700; "
+            f"color:{C_ACCENT}; background:{C_ACCENT}1A; border:1px solid {C_ACCENT}55; "
+            f"border-radius:4px; padding:0px 5px; margin-left:4px; vertical-align:middle;'>{quality_hint}</span>"
+        )
+    return icon_part, q_part
+
 
 def get_installed_ytdlp_version():
     try:
@@ -137,8 +198,9 @@ def get_installed_ytdlp_version():
     except Exception:
         return getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
 
+
 def update_ytdlp_package():
-    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"]
+    cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp[default]"]
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -195,53 +257,21 @@ def generate_mix_sequence(tracks, bpm_range=None, target_time_sec=None):
     return ordered
 
 def fetch_tracks(platform, query):
-    prefix = "ytsearch10:" if platform == 'YouTube' else "scsearch15:"
-    opts = {
-        'extract_flat': 'in_playlist', 'quiet': True, 'geo_bypass': True, 'nocheckcertificate': True,
-        'source_address': '0.0.0.0', 'retries': 5, 'socket_timeout': 20,
-    }
+    cfg = _get_source_runtime_cfg()
     if platform == 'YouTube':
-        opts['extractor_args'] = {'youtube': {'client': ['web', 'ios', 'android']}}
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            res = ydl.extract_info(f"{prefix}{query}", download=False)
-            entries = []
-            for e in res.get('entries', []):
-                if e:
-                    e['platform'] = platform
-                    entries.append(e)
-            return entries
-    except Exception:
-        return []
+        return search_youtube(
+            query,
+            limit=10,
+            include_official=cfg.get("yt_include_official", True),
+            runtime_cfg=cfg,
+        )
+    if platform == 'SoundCloud':
+        return search_soundcloud(query, limit=15, runtime_cfg=cfg)
+    return search_all_sources(query, enabled_sources=[platform], runtime_cfg=cfg)
+
 
 def fetch_direct_url(url):
-    is_sc = "soundcloud.com" in url.lower()
-    opts = {
-        'extract_flat': 'in_playlist', 'quiet': True, 'geo_bypass': True, 'nocheckcertificate': True,
-        'source_address': '0.0.0.0', 'retries': 5, 'socket_timeout': 20,
-    }
-    if not is_sc:
-        opts['extractor_args'] = {'youtube': {'client': ['ios', 'web']}}
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                return []
-            platform = 'SoundCloud' if is_sc else 'YouTube'
-            if 'entries' in info and info['entries']:
-                out = []
-                for e in info['entries']:
-                    if e:
-                        e['platform'] = platform
-                        if not e.get('url') and e.get('webpage_url'):
-                            e['url'] = e['webpage_url']
-                        out.append(e)
-                return out
-            info['platform'] = platform
-            info['url'] = info.get('webpage_url') or url
-            return [info]
-    except Exception:
-        return []
+    return fetch_direct_url_multi(url, runtime_cfg=_get_source_runtime_cfg())
 
 _PREVIEW_MEM_CACHE = {}
 
@@ -255,13 +285,63 @@ def _preview_cache_put(key, val):
     _PREVIEW_MEM_CACHE[key] = val
 
 
-def resolve_playable_preview(url, platform=None):
-    """Fetch full-track browser-playable audio bytes (eliminates YouTube 403 / 0:00 player errors and supports full timeline seeking)."""
+def resolve_playable_preview(url, platform=None, track_item=None):
+    """Fetch browser-playable audio bytes across YouTube, SoundCloud, Bandcamp, Hearthis, Deezer, Soulseek, etc."""
     cache_key = f"{platform or ''}:{url}"
     if cache_key in _PREVIEW_MEM_CACHE:
         return _PREVIEW_MEM_CACHE[cache_key]
 
-    is_sc = (platform == 'SoundCloud') or ("soundcloud" in str(url).lower())
+    item = track_item or {}
+    plat = platform or item.get("platform") or detect_platform_from_url(url)
+    cfg = _get_source_runtime_cfg()
+
+    # Deezer: instant 30s official MP3 preview
+    if plat == "Deezer" or item.get("source_type") == "deezer":
+        tid = item.get("deezer_id") or (re.search(r"/track/(\d+)", str(url)).group(1) if re.search(r"/track/(\d+)", str(url)) else "")
+        if tid:
+            try:
+                r = requests.get(f"https://api.deezer.com/track/{tid}", timeout=6)
+                if r.status_code == 200 and r.json().get("preview"):
+                    res = (r.json()["preview"], "audio/mp3")
+                    _preview_cache_put(cache_key, res)
+                    return res
+            except Exception:
+                pass
+
+    # Soulseek / Qobuz / Tidal: lookup instant studio preview by track title via Deezer/iTunes
+    if plat in ("Soulseek", "Qobuz", "Tidal") or item.get("source_type") in ("slskd", "streamrip"):
+        q_title = item.get("title") or ""
+        if q_title:
+            try:
+                r = requests.get("https://api.deezer.com/search", params={"q": q_title, "limit": 2}, timeout=5)
+                if r.status_code == 200:
+                    for it in r.json().get("data", []):
+                        if it.get("preview"):
+                            res = (it["preview"], "audio/mp3")
+                            _preview_cache_put(cache_key, res)
+                            return res
+            except Exception:
+                pass
+        return None, None
+
+    # Hearthis direct stream URL
+    if item.get("direct_audio_url"):
+        try:
+            dr = requests.get(item["direct_audio_url"], timeout=15, headers={"User-Agent": "Mozilla/5.0"}, stream=True)
+            if dr.status_code == 200:
+                buf = bytearray()
+                for chunk in dr.iter_content(chunk_size=32768):
+                    buf.extend(chunk)
+                    if len(buf) >= 3 * 1024 * 1024:
+                        break
+                if len(buf) > 10000:
+                    res = (bytes(buf), "audio/mp3")
+                    _preview_cache_put(cache_key, res)
+                    return res
+        except Exception:
+            pass
+
+    is_sc = (plat == 'SoundCloud') or ("soundcloud" in str(url).lower())
     mime_map = {
         ".m4a": "audio/mp4",
         ".mp4": "audio/mp4",
@@ -282,12 +362,11 @@ def resolve_playable_preview(url, platform=None):
             'fragment_retries': 4,
             'socket_timeout': 20,
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl_s:
-            info = ydl_s.extract_info(url, download=False)
-            if 'entries' in info and info['entries']:
-                info = info['entries'][0]
-                if not info.get('url') or 'api.soundcloud.com' in str(info.get('url', '')):
-                    info = ydl_s.extract_info(info.get('webpage_url') or info.get('url'), download=False)
+        info, _ = extract_ytdlp_resilient(url, ydl_opts, download=False, runtime_cfg=cfg)
+        if 'entries' in info and info['entries']:
+            info = info['entries'][0]
+            if not info.get('url') or 'api.soundcloud.com' in str(info.get('url', '')):
+                info, _ = extract_ytdlp_resilient(info.get('webpage_url') or info.get('url'), ydl_opts, download=False, runtime_cfg=cfg)
         stream_url = info.get('url') or ''
         if not stream_url:
             return None, None
@@ -305,60 +384,38 @@ def resolve_playable_preview(url, platform=None):
             return res
         return None, None
 
-    # YouTube / Direct URL: download full audio bytes locally (1–3s, ~3–5MB) so Chrome/Edge <audio> NEVER hits 403 / 0:00
+    # YouTube / Bandcamp / Dailymotion / Bilibili / Mixcloud: download locally via resilient multi-client extractor
     tmp_dir = CLOUD_TEMP_DIR if os.path.isdir(CLOUD_TEMP_DIR) else tempfile.gettempdir()
     os.makedirs(tmp_dir, exist_ok=True)
     tok = uuid.uuid4().hex[:8]
     out_tmpl = os.path.join(tmp_dir, f"prev_{tok}.%(ext)s")
-
-    attempts = [
-        {
-            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-            "outtmpl": out_tmpl,
-            "quiet": True,
-            "geo_bypass": True,
-            "nocheckcertificate": True,
-            "retries": 3,
-            "socket_timeout": 15,
-            "source_address": "0.0.0.0",
-            "extractor_args": {"youtube": {"client": ["ios"]}},
-        },
-        {
-            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-            "outtmpl": out_tmpl,
-            "quiet": True,
-            "geo_bypass": True,
-            "nocheckcertificate": True,
-            "retries": 3,
-            "socket_timeout": 15,
-            "source_address": "0.0.0.0",
-            "extractor_args": {"youtube": {"client": ["ios", "web", "android"]}},
-            **_ytdlp_js_opts(),
-        },
-    ]
-
-    for opts in attempts:
-        fpath = None
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl_s:
-                info = ydl_s.extract_info(url, download=True)
-                if 'entries' in info and info['entries']:
-                    info = info['entries'][0]
-                fpath = ydl_s.prepare_filename(info)
-            if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 10000:
-                ext = os.path.splitext(fpath)[1].lower()
-                mime = mime_map.get(ext, "audio/mp4")
-                with open(fpath, "rb") as af:
-                    raw_bytes = af.read()
-                res = (raw_bytes, mime)
-                _preview_cache_put(cache_key, res)
-                return res
-        except Exception:
-            pass
-        finally:
-            if fpath and os.path.exists(fpath):
-                try: os.remove(fpath)
-                except Exception: pass
+    base_opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+        "outtmpl": out_tmpl,
+        "quiet": True,
+        "geo_bypass": True,
+        "nocheckcertificate": True,
+        "retries": 3,
+        "socket_timeout": 18,
+        "source_address": "0.0.0.0",
+    }
+    fpath = None
+    try:
+        _, fpath = extract_ytdlp_resilient(url, base_opts, download=True, runtime_cfg=cfg)
+        if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 10000:
+            ext = os.path.splitext(fpath)[1].lower()
+            mime = mime_map.get(ext, "audio/mp4")
+            with open(fpath, "rb") as af:
+                raw_bytes = af.read()
+            res = (raw_bytes, mime)
+            _preview_cache_put(cache_key, res)
+            return res
+    except Exception:
+        pass
+    finally:
+        if fpath and os.path.exists(fpath):
+            try: os.remove(fpath)
+            except Exception: pass
 
     return None, None
 
@@ -417,7 +474,6 @@ def resolve_ai_preview_stream(track_query):
         search_opts = {
             "extract_flat": "in_playlist", "quiet": True, "geo_bypass": True,
             "nocheckcertificate": True, "socket_timeout": 12, "source_address": "0.0.0.0",
-            "extractor_args": {"youtube": {"client": ["web", "ios", "android"]}},
         }
         with yt_dlp.YoutubeDL(search_opts) as ydl:
             res = ydl.extract_info(f"ytsearch3:{track_query}", download=False)
@@ -489,11 +545,11 @@ def fetch_and_analyze_single_track(full_name, target_dir):
             try: os.remove(dz_tmp)
             except Exception: pass
 
-    # 2. Fallback: 2-step YouTube search -> single video audio download (avoids ytsearch1 + noplaylist bug)
+    # 2. Fallback: 2-step YouTube search -> single video audio download with resilient client fallback
+    cfg = _get_source_runtime_cfg()
     search_opts = {
         "extract_flat": "in_playlist", "quiet": True, "geo_bypass": True,
         "nocheckcertificate": True, "socket_timeout": 12, "source_address": "0.0.0.0",
-        "extractor_args": {"youtube": {"client": ["web", "ios", "android"]}},
     }
     dl_opts = {
         "format": "bestaudio/best",
@@ -504,8 +560,6 @@ def fetch_and_analyze_single_track(full_name, target_dir):
         "retries": 3,
         "socket_timeout": 15,
         "source_address": "0.0.0.0",
-        "extractor_args": {"youtube": {"client": ["ios", "web"]}},
-        **_ytdlp_js_opts(),
     }
 
     for query in [full_name, f"{full_name} audio"]:
@@ -523,9 +577,7 @@ def fetch_and_analyze_single_track(full_name, target_dir):
             if not vid_url:
                 continue
 
-            with yt_dlp.YoutubeDL(dl_opts) as ydl:
-                info = ydl.extract_info(vid_url, download=True)
-                dl_file = ydl.prepare_filename(info)
+            _, dl_file = extract_ytdlp_resilient(vid_url, dl_opts, download=True, runtime_cfg=cfg)
 
             if dl_file and os.path.exists(dl_file):
                 converted_file = os.path.splitext(dl_file)[0] + f"_conv_{temp_id}.mp3"
@@ -766,8 +818,20 @@ def _embed_cover_art(audio_path, target_codec, cover_path):
     return False
 
 
-def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, down_dir, prog_bar):
-    """Download, encode to MP3/FLAC/AIFF, tag metadata, and optionally run fast BPM/Key analysis with live 4-stage progress."""
+def _extract_audio_with_progress(url_or_item, target_codec, active_fmt, file_prefix, down_dir, prog_bar):
+    """Download from Stage 1/2/3 source (YouTube/YT Music/SoundCloud/Bandcamp/Hearthis/Soulseek/Deezer/streamrip),
+    encode to MP3/FLAC/AIFF, tag metadata, and optionally run fast BPM/Key analysis + artwork."""
+    if isinstance(url_or_item, dict):
+        track_item = dict(url_or_item)
+        url = str(track_item.get("url") or track_item.get("webpage_url") or "")
+    else:
+        url = str(url_or_item or "")
+        track_item = {"url": url, "platform": detect_platform_from_url(url), "source_type": "ytdlp"}
+
+    source_type = track_item.get("source_type") or "ytdlp"
+    platform = track_item.get("platform") or detect_platform_from_url(url)
+    cfg = _get_source_runtime_cfg()
+
     def _fmt_speed(spd):
         if not spd:
             return ""
@@ -790,81 +854,155 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
                 raw_pct = 0.25
             bar_val = 0.05 + raw_pct * 0.60
             spd_txt = _fmt_speed(d.get("speed"))
-            prog_bar.progress(bar_val, text=f"⬇️ 오디오 다운로드 중... {int(raw_pct * 100)}%{spd_txt}")
+            prog_bar.progress(bar_val, text=f"⬇️ [{platform}] 오디오 다운로드 중... {int(raw_pct * 100)}%{spd_txt}")
         elif st_status == "finished":
             prog_bar.progress(0.68, text=f"🎛️ {active_fmt} 오디오 변환 준비 중...")
 
-    def postprocessor_hook(d):
-        p_status = d.get("status")
-        if p_status in ("started", "processing"):
-            q_lbl = "Lossless" if target_codec == "flac" else ("16-bit 44.1kHz PCM" if target_codec == "aiff" else "320kbps")
-            prog_bar.progress(0.76, text=f"🎛️ {active_fmt} ({q_lbl}) 인코딩 중...")
-        elif p_status == "finished":
-            prog_bar.progress(0.84, text="🏷️ ID3 메타데이터 태그 적용 중...")
+    def _prog_cb(frac, txt):
+        prog_bar.progress(max(0.0, min(1.0, float(frac))), text=txt)
 
     os.makedirs(down_dir, exist_ok=True)
-    prog_bar.progress(0.03, text="🔎 음원 스트림 연결 중...")
+    prog_bar.progress(0.03, text=f"🔎 [{platform}] 음원 스트림 연결 중...")
     safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", str(file_prefix))[:32]
     tmp_token = uuid.uuid4().hex[:8]
-    is_sc = "soundcloud" in str(url).lower()
 
-    ydl_opts = {
-        "format": "bestaudio/best",
-        "outtmpl": os.path.join(down_dir, f"{safe_prefix}_{tmp_token}.%(ext)s"),
-        "quiet": True,
-        "geo_bypass": True,
-        "nocheckcertificate": True,
-        "retries": 5,
-        "fragment_retries": 5,
-        "socket_timeout": 20,
-        "concurrent_fragment_downloads": 4,
-        "progress_hooks": [progress_hook],
-        "postprocessor_hooks": [postprocessor_hook],
-        "source_address": "0.0.0.0",
-    }
-    if not is_sc:
-        ydl_opts["extractor_args"] = {"youtube": {"client": ["ios", "web"]}}
-        ydl_opts.update(_ytdlp_js_opts())
+    i_dict = {}
+    orig_file = None
 
-    if target_codec == "mp3":
-        ydl_opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "320"}]
-        ydl_opts["postprocessor_args"] = {
-            "ffmpeg": [
-                "-ar", "44100", "-ac", "2", "-b:a", "320k",
-                "-af", "aresample=async=1:first_pts=0",
-                "-write_xing", "0", "-id3v2_version", "3",
-            ]
+    if source_type == "slskd" and track_item.get("slskd_meta"):
+        client = SlskdClient(
+            cfg.get("slskd_url"),
+            api_key=cfg.get("slskd_api_key", ""),
+            username=cfg.get("slskd_username", ""),
+            password=cfg.get("slskd_password", ""),
+        )
+        orig_file, i_dict = client.download_track(
+            track_item["slskd_meta"],
+            cfg.get("slskd_download_dir", ""),
+            down_dir,
+            progress_cb=_prog_cb,
+        )
+    elif source_type == "deezer" or platform == "Deezer":
+        dz_id = track_item.get("deezer_id")
+        if not dz_id:
+            m_dz = re.search(r"/track/(\d+)", url)
+            dz_id = m_dz.group(1) if m_dz else ""
+        if not dz_id:
+            raise RuntimeError("Deezer 트랙 ID를 찾을 수 없습니다.")
+        dz_client = DeezerClient(cfg.get("deezer_arl", ""))
+        orig_file, i_dict = dz_client.download_track(
+            dz_id,
+            down_dir,
+            prefer_lossless=(target_codec in ("flac", "aiff")),
+            progress_cb=_prog_cb,
+        )
+    elif source_type == "streamrip" or platform in ("Qobuz", "Tidal"):
+        orig_file, i_dict = download_via_streamrip(url, down_dir, progress_cb=_prog_cb)
+    elif source_type == "direct_http" and track_item.get("direct_audio_url"):
+        try:
+            orig_file, i_dict = download_direct_http_audio(
+                track_item["direct_audio_url"],
+                down_dir,
+                f"{safe_prefix}_{tmp_token}",
+                track_meta=track_item,
+                progress_cb=_prog_cb,
+            )
+        except Exception:
+            # Automatic fallback to yt-dlp page URL if direct HTTP fails
+            base_opts = {
+                "format": "bestaudio/best",
+                "outtmpl": os.path.join(down_dir, f"{safe_prefix}_{tmp_token}.%(ext)s"),
+                "quiet": True,
+                "geo_bypass": True,
+                "nocheckcertificate": True,
+                "retries": 5,
+                "fragment_retries": 5,
+                "socket_timeout": 20,
+                "concurrent_fragment_downloads": 4,
+                "progress_hooks": [progress_hook],
+                "source_address": "0.0.0.0",
+            }
+            i_dict, orig_file = extract_ytdlp_resilient(url, base_opts, download=True, runtime_cfg=cfg)
+    else:
+        base_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join(down_dir, f"{safe_prefix}_{tmp_token}.%(ext)s"),
+            "quiet": True,
+            "geo_bypass": True,
+            "nocheckcertificate": True,
+            "retries": 5,
+            "fragment_retries": 5,
+            "socket_timeout": 20,
+            "concurrent_fragment_downloads": 4,
+            "progress_hooks": [progress_hook],
+            "source_address": "0.0.0.0",
         }
-    elif target_codec == "flac":
-        ydl_opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "flac"}]
-        ydl_opts["postprocessor_args"] = {
-            "ffmpeg": ["-ar", "44100", "-ac", "2", "-af", "aresample=async=1:first_pts=0"]
-        }
+        i_dict, orig_file = extract_ytdlp_resilient(url, base_opts, download=True, runtime_cfg=cfg)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        i_dict = ydl.extract_info(url, download=True)
-        orig_file = ydl.prepare_filename(i_dict)
+    if not orig_file or not os.path.exists(orig_file):
+        raise RuntimeError("원본 오디오 파일을 다운로드하지 못했습니다.")
+
+    # Preserve fallback metadata from track_item if extractor returned minimal fields
+    if not i_dict.get("title") and track_item.get("title"):
+        i_dict["title"] = track_item["title"]
+    if not i_dict.get("uploader") and track_item.get("uploader"):
+        i_dict["uploader"] = track_item["uploader"]
+    if not i_dict.get("thumbnail") and track_item.get("thumbnail"):
+        i_dict["thumbnail"] = track_item["thumbnail"]
+    i_dict.setdefault("platform", platform)
+
+    # Unified high-precision FFmpeg encoding to MP3 (320k) / FLAC (Lossless) / AIFF (16-bit 44.1kHz PCM)
+    target_ext = f".{target_codec}"
+    converted_file = os.path.splitext(orig_file)[0] + target_ext
+    need_convert = os.path.splitext(orig_file)[1].lower() != target_ext
+    # Always normalize MP3/AIFF/FLAC through a clean temp target if same extension
+    tmp_conv_out = (converted_file + f".enc{target_ext}") if not need_convert else converted_file
 
     if target_codec == "aiff":
         prog_bar.progress(0.76, text="🎛️ AIFF (16-bit 44.1kHz PCM · CDJ/XDJ 표준) 인코딩 중...")
-        aiff_file = os.path.splitext(orig_file)[0] + ".aiff"
-        conv_res = subprocess.run(
-            [
-                "ffmpeg", "-y", "-v", "error", "-i", orig_file,
-                "-vn", "-c:a", "pcm_s16be", "-ar", "44100", "-ac", "2",
-                "-af", "aresample=async=1:first_pts=0",
-                "-write_id3v2", "1", "-id3v2_version", "3",
-                "-f", "aiff", aiff_file,
-            ],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-            creationflags=SUBPROCESS_FLAGS, timeout=180,
-        )
-        if conv_res.returncode != 0 or not os.path.exists(aiff_file):
-            raise RuntimeError(f"AIFF 변환 실패: {(conv_res.stderr or '').strip()[:140]}")
-        if orig_file != aiff_file and os.path.exists(orig_file):
-            try: os.remove(orig_file)
-            except Exception: pass
-        prog_bar.progress(0.84, text="🏷️ ID3 메타데이터 태그 적용 중...")
+        ff_cmd = [
+            "ffmpeg", "-y", "-v", "error", "-i", orig_file,
+            "-vn", "-c:a", "pcm_s16be", "-ar", "44100", "-ac", "2",
+            "-af", "aresample=async=1:first_pts=0",
+            "-write_id3v2", "1", "-id3v2_version", "3",
+            "-f", "aiff", tmp_conv_out,
+        ]
+    elif target_codec == "flac":
+        prog_bar.progress(0.76, text="🎛️ FLAC (무손실 44.1kHz) 인코딩 중...")
+        ff_cmd = [
+            "ffmpeg", "-y", "-v", "error", "-i", orig_file,
+            "-vn", "-c:a", "flac", "-ar", "44100", "-ac", "2",
+            "-af", "aresample=async=1:first_pts=0",
+            tmp_conv_out,
+        ]
+    else:
+        prog_bar.progress(0.76, text="🎛️ MP3 (320kbps · 44.1kHz) 인코딩 중...")
+        ff_cmd = [
+            "ffmpeg", "-y", "-v", "error", "-i", orig_file,
+            "-vn", "-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "2",
+            "-af", "aresample=async=1:first_pts=0",
+            "-write_xing", "0", "-id3v2_version", "3",
+            tmp_conv_out,
+        ]
+
+    conv_res = subprocess.run(
+        ff_cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=SUBPROCESS_FLAGS,
+        timeout=180,
+    )
+    if conv_res.returncode != 0 or not os.path.exists(tmp_conv_out):
+        raise RuntimeError(f"{active_fmt} 변환 실패: {(conv_res.stderr or '').strip()[:140]}")
+    if tmp_conv_out != converted_file:
+        os.replace(tmp_conv_out, converted_file)
+    elif orig_file != converted_file and os.path.exists(orig_file):
+        try:
+            os.remove(orig_file)
+        except Exception:
+            pass
+    prog_bar.progress(0.84, text="🏷️ ID3 메타데이터 태그 적용 중...")
 
     clean_t, final_file_path = process_downloaded_file(i_dict, target_codec, orig_file, down_dir)
 
@@ -903,12 +1041,12 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
 
     art_bytes = None
     want_embed_art = st.session_state.get("embed_artwork", True)
-    want_save_art = st.session_state.get("save_artwork_file", True)
+    want_save_art = st.session_state.get("save_artwork_file", False)
     if (want_embed_art or want_save_art) and os.path.exists(final_file_path):
         prog_bar.progress(0.94, text="🖼️ 앨범 아트워크 검색 · 적용 중...")
         cover_file = None
         try:
-            art_bytes = _fetch_cover_art_bytes(clean_t, i_dict)
+            art_bytes = _fetch_cover_art_bytes(clean_t, i_dict, fallback_thumb_url=track_item.get("thumbnail", ""))
             if want_embed_art and art_bytes:
                 cover_file = os.path.join(down_dir, f"cover_{uuid.uuid4().hex[:8]}.jpg")
                 with open(cover_file, "wb") as cf:
@@ -923,6 +1061,23 @@ def _extract_audio_with_progress(url, target_codec, active_fmt, file_prefix, dow
 
     prog_bar.progress(0.97, text="💾 파일 저장 마무리 중...")
     return clean_t, final_file_path, det, art_bytes
+
+
+def _extract_with_candidate_fallback(candidates, target_codec, active_fmt, file_prefix, down_dir, prog_bar):
+    """Try ranked candidates in order; if one fails (geo/age/403/timeout), automatically fall back to the next source."""
+    last_err = None
+    for idx, cand in enumerate(candidates[:4]):
+        try:
+            if idx > 0:
+                plat = cand.get("platform", "Alt")
+                prog_bar.progress(0.04, text=f"🔄 대체 소스 재시도 ({idx + 1}/{min(4, len(candidates))}) · [{plat}]...")
+            return _extract_audio_with_progress(cand, target_codec, active_fmt, f"{file_prefix}_c{idx}", down_dir, prog_bar)
+        except Exception as ex:
+            last_err = ex
+            continue
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError("다운로드 가능한 음원 후보를 찾지 못했습니다.")
 
 
 def _format_analysis_badge(det):
@@ -941,37 +1096,43 @@ def _format_analysis_badge(det):
 
 
 def _download_track_audio_fast(query, tmp_dir, tag):
-    """Download raw audio stream quickly for DJ mixset assembly (YouTube -> SoundCloud fallback)."""
-    cands = fetch_tracks("YouTube", query)
-    valid = [v for v in cands if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720]
-    if not valid:
-        sc_cands = fetch_tracks("SoundCloud", query)
-        valid = [v for v in sc_cands if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720]
-    if not valid:
-        return None
-
-    url = valid[0]["url"]
-    is_sc = "soundcloud" in str(url).lower()
-    out_tmpl = os.path.join(tmp_dir, f"mixsrc_{tag}_{uuid.uuid4().hex[:6]}.%(ext)s")
-    opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-        "outtmpl": out_tmpl,
-        "quiet": True,
-        "geo_bypass": True,
-        "nocheckcertificate": True,
-        "retries": 3,
-        "fragment_retries": 3,
-        "socket_timeout": 18,
-        "source_address": "0.0.0.0",
-    }
-    if not is_sc:
-        opts["extractor_args"] = {"youtube": {"client": ["ios", "web"]}}
-        opts.update(_ytdlp_js_opts())
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        fpath = ydl.prepare_filename(info)
-    if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 15000:
-        return fpath
+    """Download raw audio stream quickly for DJ mixset assembly across all enabled sources with auto-fallback."""
+    cfg = _get_source_runtime_cfg()
+    cands = find_ranked_candidates(
+        query,
+        enabled_sources=cfg.get("search_sources", DEFAULT_SEARCH_SOURCES),
+        runtime_cfg=cfg,
+        max_candidates=4,
+    )
+    for cand in cands:
+        try:
+            src_type = cand.get("source_type") or "ytdlp"
+            if src_type == "deezer" and cand.get("deezer_id") and cfg.get("deezer_arl"):
+                fpath, _ = DeezerClient(cfg["deezer_arl"]).download_track(cand["deezer_id"], tmp_dir, prefer_lossless=False)
+                if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 15000:
+                    return fpath
+            elif src_type == "direct_http" and cand.get("direct_audio_url"):
+                fpath, _ = download_direct_http_audio(cand["direct_audio_url"], tmp_dir, f"mixsrc_{tag}", track_meta=cand)
+                if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 15000:
+                    return fpath
+            elif src_type == "ytdlp" and cand.get("url"):
+                out_tmpl = os.path.join(tmp_dir, f"mixsrc_{tag}_{uuid.uuid4().hex[:6]}.%(ext)s")
+                opts = {
+                    "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+                    "outtmpl": out_tmpl,
+                    "quiet": True,
+                    "geo_bypass": True,
+                    "nocheckcertificate": True,
+                    "retries": 3,
+                    "fragment_retries": 3,
+                    "socket_timeout": 18,
+                    "source_address": "0.0.0.0",
+                }
+                _, fpath = extract_ytdlp_resilient(cand["url"], opts, download=True, runtime_cfg=cfg)
+                if fpath and os.path.exists(fpath) and os.path.getsize(fpath) > 15000:
+                    return fpath
+        except Exception:
+            continue
     return None
 
 
@@ -1141,28 +1302,29 @@ def _batch_download_playlist_in_order(playlist_title, track_queries, active_fmt,
     failed_tracks = []
     total = max(1, len(track_queries))
 
+    cfg = _get_source_runtime_cfg()
     for idx, q in enumerate(track_queries, start=1):
         num_tag = f"{idx:02d}"
-        overall.progress((idx - 1) / total, text=f"📦 [{idx}/{total}] 검색·추출 중: {q}")
+        overall.progress((idx - 1) / total, text=f"📦 [{idx}/{total}] 멀티 소스 검색·추출 중: {q}")
         try:
-            cands = fetch_tracks("YouTube", q)
-            valid = [v for v in cands if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720]
-            if not valid:
-                sc_cands = fetch_tracks("SoundCloud", q)
-                valid = [v for v in sc_cands if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720]
+            valid = find_ranked_candidates(
+                q,
+                enabled_sources=cfg.get("search_sources", DEFAULT_SEARCH_SOURCES),
+                runtime_cfg=cfg,
+                max_candidates=4,
+            )
             if not valid:
                 failed_tracks.append(f"#{num_tag} {q} (공개 음원 없음)")
                 continue
 
-            best_vid = valid[0]
             sub_prog = sub_prog_slot.progress(0.0, text=f"#{num_tag} {q} 다운로드 중...")
-            clean_t, final_path, _, art_bytes = _extract_audio_with_progress(
-                best_vid["url"], target_codec, active_fmt, f"batch_{num_tag}", st.session_state.local_dir, sub_prog
+            clean_t, final_path, _, art_bytes = _extract_with_candidate_fallback(
+                valid, target_codec, active_fmt, f"batch_{num_tag}", st.session_state.local_dir, sub_prog
             )
             if os.path.exists(final_path):
                 numbered_title = f"{num_tag}_{clean_t}"
                 dest_path = save_to_desktop_folder(final_path, numbered_title, target_codec, out_folder)
-                if st.session_state.get("save_artwork_file", True) and art_bytes:
+                if st.session_state.get("save_artwork_file", False) and art_bytes:
                     _save_artwork_next_to_audio(art_bytes, dest_path)
                 saved_files.append(os.path.basename(dest_path))
             else:
@@ -1191,7 +1353,7 @@ def render_inline_search_box(target_id):
     if st.session_state.get('inline_search_target') == target_id:
         st.markdown(f"<div style='margin-top: 2px; margin-bottom: 12px; padding: 14px; border: 1px solid {C_ACCENT}; border-radius: 0 0 8px 8px; background-color: {C_BG_SEC}; box-shadow: 0 4px 12px rgba(0,0,0,0.2);'>", unsafe_allow_html=True)
         c_head, c_close = st.columns([8.5, 1.5])
-        with c_head: st.markdown(f"<span style='color:{C_ACCENT}; font-weight:800; font-size:15px;'>⬇️ 즉시 재생 및 다운로드 (YouTube Top 5)</span>", unsafe_allow_html=True)
+        with c_head: st.markdown(f"<span style='color:{C_ACCENT}; font-weight:800; font-size:15px;'>⬇️ 즉시 재생 및 다운로드 (멀티 소스 Top 6)</span>", unsafe_allow_html=True)
         with c_close:
             if st.button("✖ 닫기", key=f"close_{target_id}", use_container_width=True):
                 st.session_state.inline_search_target = None
@@ -1204,15 +1366,16 @@ def render_inline_search_box(target_id):
                 t_str = f"{int(v_duration) // 60}:{int(v_duration) % 60:02d}" if v_duration else "미상"
                 v_title = video.get('title', 'Unknown')
                 unique_k = f"{target_id}_{r_idx}_{video.get('id', uuid.uuid4().hex[:6])}"
+                p_icon, q_badge = _platform_badge_html(video.get("platform", "YouTube"), video.get("quality_hint", ""))
                 
                 c_title, c_play, c_art, c_dl = st.columns([5.3, 1.5, 1.0, 2.2])
                 with c_title:
-                    st.markdown(f"<div style='padding-top:6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;'>{yt_icon} <span style='color:{C_TEXT_MAIN}; font-size:14px; font-weight:600;'>{v_title}</span> <span style='color:{C_TEXT_DARK}; font-size:13px;'>({t_str})</span></div>", unsafe_allow_html=True)
+                    st.markdown(f"<div style='padding-top:6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;'>{p_icon}<span style='color:{C_TEXT_MAIN}; font-size:14px; font-weight:600;'>{v_title}</span>{q_badge} <span style='color:{C_TEXT_DARK}; font-size:13px;'>({t_str})</span></div>", unsafe_allow_html=True)
                 with c_play:
                     if st.button("▶ Play", key=f"inl_play_{unique_k}", use_container_width=True):
                         with st.spinner("연결 중..."):
                             try:
-                                p_data, p_mime = resolve_playable_preview(video['url'], video.get('platform'))
+                                p_data, p_mime = resolve_playable_preview(video['url'], video.get('platform'), track_item=video)
                                 if p_data:
                                     st.session_state.inline_preview_target = unique_k
                                     st.session_state.inline_preview_url = p_data
@@ -1276,7 +1439,7 @@ def render_inline_search_box(target_id):
                     dl_prog = inl_prog_slot.progress(0.0, text="⏳ 추출 준비 중...")
                     try:
                         clean_t, final_file_path, det, art_bytes = _extract_audio_with_progress(
-                            video['url'], target_codec, active_fmt, f"inl_{unique_k}", st.session_state.local_dir, dl_prog
+                            video, target_codec, active_fmt, f"inl_{unique_k}", st.session_state.local_dir, dl_prog
                         )
                         badge_html = _format_analysis_badge(det)
                         if os.path.exists(final_file_path):
@@ -1286,7 +1449,7 @@ def render_inline_search_box(target_id):
                                     st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
                                 )
                                 art_note = ""
-                                if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                if st.session_state.get("save_artwork_file", False) and art_bytes:
                                     if _save_artwork_next_to_audio(art_bytes, saved_path):
                                         art_note = " + 🖼️JPG"
                                 saved_name = os.path.basename(saved_path)
@@ -1300,7 +1463,7 @@ def render_inline_search_box(target_id):
                                         "filename": f"{clean_t}.{target_codec}",
                                         "mime": _codec_to_mime(target_codec)
                                     }
-                                if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                if st.session_state.get("save_artwork_file", False) and art_bytes:
                                     st.session_state.setdefault("ready_art_downloads", {})[unique_k] = {
                                         "bytes": art_bytes,
                                         "filename": f"{clean_t}.jpg"
@@ -1359,9 +1522,18 @@ _desktop_cfg = load_desktop_settings() if IS_DESKTOP else {}
 if 'desktop_direct_save' not in st.session_state: st.session_state.desktop_direct_save = _desktop_cfg.get("direct_save", True)
 if 'desktop_auto_analyze' not in st.session_state: st.session_state.desktop_auto_analyze = _desktop_cfg.get("auto_analyze", True)
 if 'embed_artwork' not in st.session_state: st.session_state.embed_artwork = _desktop_cfg.get("embed_artwork", True)
-if 'save_artwork_file' not in st.session_state: st.session_state.save_artwork_file = _desktop_cfg.get("save_artwork_file", True)
+if 'save_artwork_file' not in st.session_state: st.session_state.save_artwork_file = _desktop_cfg.get("save_artwork_file", False)
 if 'desktop_auto_update' not in st.session_state: st.session_state.desktop_auto_update = _desktop_cfg.get("auto_update", True)
 if 'desktop_save_dir' not in st.session_state: st.session_state.desktop_save_dir = _desktop_cfg.get("save_dir", DEFAULT_DESKTOP_SAVE_DIR)
+if 'yt_browser_cookies' not in st.session_state: st.session_state.yt_browser_cookies = _desktop_cfg.get("yt_browser_cookies", "")
+if 'yt_cookies_file' not in st.session_state: st.session_state.yt_cookies_file = _desktop_cfg.get("yt_cookies_file", "")
+if 'yt_include_official' not in st.session_state: st.session_state.yt_include_official = _desktop_cfg.get("yt_include_official", True)
+if 'search_sources' not in st.session_state: st.session_state.search_sources = list(_desktop_cfg.get("search_sources", DEFAULT_SEARCH_SOURCES))
+if 'slskd_enabled' not in st.session_state: st.session_state.slskd_enabled = _desktop_cfg.get("slskd_enabled", False)
+if 'slskd_url' not in st.session_state: st.session_state.slskd_url = _desktop_cfg.get("slskd_url", "http://127.0.0.1:5030")
+if 'slskd_download_dir' not in st.session_state: st.session_state.slskd_download_dir = _desktop_cfg.get("slskd_download_dir", "")
+if 'deezer_enabled' not in st.session_state: st.session_state.deezer_enabled = _desktop_cfg.get("deezer_enabled", False)
+if 'streamrip_enabled' not in st.session_state: st.session_state.streamrip_enabled = _desktop_cfg.get("streamrip_enabled", False)
 if 'bookmarks' not in st.session_state: st.session_state.bookmarks = load_bookmarks()
 if 'ai_history' not in st.session_state: st.session_state.ai_history = load_ai_history()
 if 'current_view' not in st.session_state: st.session_state.current_view = "Search"
@@ -1626,9 +1798,22 @@ with u6:
             st.session_state.openrouter_api_key_input = pop_or.strip()
             st.success("API Key가 저장되고 최신 모델 목록이 새로고침됩니다!")
 
+        st.divider()
+        st.markdown("**🖼️ 아트워크 · 다운로드 저장 설정**")
+        new_embed_art = st.toggle(
+            "🖼️ 앨범 아트워크 파일 내부 삽입 (MP3 · FLAC · AIFF)",
+            value=st.session_state.get("embed_artwork", True),
+            key="toggle_embed_artwork",
+            help="iTunes/Deezer 공식 커버(최대 1000px)를 음원 태그 내부에 자동 삽입합니다. Rekordbox · CDJ · XDJ에 표시됩니다.",
+        )
+        new_save_art = st.toggle(
+            "🖼️ 그림 파일(.jpg) 별도 함께 저장 (요청 시)",
+            value=st.session_state.get("save_artwork_file", False),
+            key="toggle_save_artwork_file",
+            help="초기 기본값은 꺼짐(OFF)입니다. 켜두면 AIFF/MP3/FLAC 다운로드 시 같은 폴더에 동일 이름의 .jpg 커버 이미지를 함께 저장합니다.",
+        )
+
         if IS_DESKTOP:
-            st.divider()
-            st.markdown("**🎵 다운로드 저장 설정**")
             new_direct = st.toggle(
                 "지정 폴더에 바로 저장 (원클릭)",
                 value=st.session_state.get("desktop_direct_save", True),
@@ -1639,18 +1824,6 @@ with u6:
                 value=st.session_state.get("desktop_auto_analyze", True),
                 key="toggle_desktop_auto_analyze",
                 help="끄면 BPM/Key 분석을 건너뛰고 즉시 저장됩니다.",
-            )
-            new_embed_art = st.toggle(
-                "🖼️ 앨범 아트워크 자동 삽입 (MP3 · FLAC · AIFF)",
-                value=st.session_state.get("embed_artwork", True),
-                key="toggle_embed_artwork",
-                help="Deezer/iTunes 공식 앨범 커버(최대 1000px)를 우선 찾고, 없으면 YouTube/SoundCloud 썸네일을 정사각형으로 잘라 파일에 넣습니다. Rekordbox · CDJ · XDJ에서 표시됩니다.",
-            )
-            new_save_art = st.toggle(
-                "🖼️ 아트워크 이미지(.jpg) 별도 함께 저장",
-                value=st.session_state.get("save_artwork_file", True),
-                key="toggle_save_artwork_file",
-                help="음원 저장 시 같은 폴더에 동일한 이름의 .jpg 커버 이미지를 함께 저장합니다.",
             )
             if "pending_desktop_save_dir" in st.session_state:
                 st.session_state.input_desktop_save_dir = st.session_state.pop("pending_desktop_save_dir")
@@ -1665,7 +1838,7 @@ with u6:
                 new_direct != st.session_state.get("desktop_direct_save")
                 or new_auto_analyze != st.session_state.get("desktop_auto_analyze")
                 or new_embed_art != st.session_state.get("embed_artwork", True)
-                or new_save_art != st.session_state.get("save_artwork_file", True)
+                or new_save_art != st.session_state.get("save_artwork_file", False)
                 or new_dir.strip() != st.session_state.get("desktop_save_dir")
             ):
                 st.session_state.desktop_direct_save = new_direct
@@ -1688,6 +1861,166 @@ with u6:
             with b_pop2:
                 if st.button("↗ 폴더 열기", key="btn_open_save_dir_pop", use_container_width=True):
                     open_local_folder(st.session_state.desktop_save_dir)
+        else:
+            if (
+                new_embed_art != st.session_state.get("embed_artwork", True)
+                or new_save_art != st.session_state.get("save_artwork_file", False)
+            ):
+                st.session_state.embed_artwork = new_embed_art
+                st.session_state.save_artwork_file = new_save_art
+
+        st.divider()
+        with st.expander("🛡️ 1~2단계: YouTube/SoundCloud 우회 · 쿠키 · 다중 소스", expanded=False):
+            new_inc_off = st.toggle(
+                "YouTube Music 공식 음원 (- Topic · VEVO) 포함",
+                value=st.session_state.get("yt_include_official", True),
+                key="toggle_yt_include_official",
+                help="켜두면 YouTube Music 공식 스튜디오 음원(- Topic)과 VEVO 트랙이 검색 결과에 포함됩니다.",
+            )
+            cookie_keys = list(BROWSER_COOKIE_CHOICES.keys())
+            cur_bk = st.session_state.get("yt_browser_cookies", "")
+            cur_idx = cookie_keys.index(cur_bk) if cur_bk in cookie_keys else 0
+            new_browser_c = st.selectbox(
+                "브라우저 쿠키 연동 (연령제한 · 봇 차단 · SoundCloud Go+ 우회)",
+                options=cookie_keys,
+                index=cur_idx,
+                format_func=lambda k: BROWSER_COOKIE_CHOICES.get(k, k),
+                key="sel_yt_browser_cookies",
+                help="로그인된 브라우저 쿠키를 사용해 YouTube 봇 차단/연령제한 및 SoundCloud Go+ 풀트랙을 다운로드합니다. 실패 시 자동으로 비로그인 모드로 폴백합니다.",
+            )
+            if "pending_yt_cookies_file" in st.session_state:
+                st.session_state.input_yt_cookies_file = st.session_state.pop("pending_yt_cookies_file")
+            elif "input_yt_cookies_file" not in st.session_state:
+                st.session_state.input_yt_cookies_file = st.session_state.get("yt_cookies_file", "")
+            new_cfile = st.text_input(
+                "cookies.txt 파일 경로 (선택 · Windows Chrome 잠금 시 최우선 적용)",
+                key="input_yt_cookies_file",
+                placeholder="예: C:\\Users\\...\\cookies.txt (비워두면 위 브라우저 설정 사용)",
+            )
+            if IS_DESKTOP:
+                if st.button("📄 cookies.txt 파일 선택", key="btn_pick_cookies_txt", use_container_width=True):
+                    picked_c = pick_local_file_dialog(
+                        title="Netscape cookies.txt 선택",
+                        file_filter="Cookie Files (*.txt)|*.txt|All Files (*.*)|*.*",
+                    )
+                    if picked_c:
+                        st.session_state.yt_cookies_file = picked_c
+                        st.session_state.pending_yt_cookies_file = picked_c
+                        save_desktop_settings()
+                        st.rerun()
+
+            if (
+                new_inc_off != st.session_state.get("yt_include_official", True)
+                or new_browser_c != st.session_state.get("yt_browser_cookies", "")
+                or new_cfile.strip() != st.session_state.get("yt_cookies_file", "")
+            ):
+                st.session_state.yt_include_official = new_inc_off
+                st.session_state.yt_browser_cookies = new_browser_c
+                st.session_state.yt_cookies_file = new_cfile.strip()
+                save_desktop_settings()
+
+            js_detected = list(get_ytdlp_js_opts().get("js_runtimes", {}).keys())
+            if js_detected:
+                st.caption(f"✅ JS 챌린지 런타임 감지됨: `{', '.join(js_detected)}` (YouTube EJS 자동 적용)")
+            else:
+                st.caption("⚠️ Node.js 또는 Deno가 감지되지 않았습니다. 설치 시 YouTube 추출 성공률이 더 높아집니다.")
+
+        with st.expander("💎 3단계: 무손실 소스 연동 (Soulseek · Deezer HiFi · Qobuz/Tidal)", expanded=False):
+            src_sec = load_source_secrets()
+            st.markdown("**1) Soulseek (`slskd` 로컬 연동 · 진짜 무손실 FLAC/AIFF/Extended Mix)**")
+            new_slskd_on = st.toggle(
+                "Soulseek (`slskd`) 검색 · 다운로드 활성화",
+                value=st.session_state.get("slskd_enabled", False),
+                key="toggle_slskd_enabled",
+            )
+            new_slskd_url = st.text_input(
+                "slskd 서버 주소",
+                value=st.session_state.get("slskd_url", "http://127.0.0.1:5030"),
+                key="input_slskd_url",
+                placeholder="http://127.0.0.1:5030",
+            )
+            new_slskd_key = st.text_input(
+                "slskd API Key (권장) 또는 아래 아이디/비밀번호 입력",
+                value=src_sec.get("slskd_api_key", ""),
+                type="password",
+                key="input_slskd_api_key",
+            )
+            sk_u, sk_p = st.columns(2)
+            with sk_u:
+                new_slskd_user = st.text_input("slskd 아이디 (선택)", value=src_sec.get("slskd_username", ""), key="input_slskd_user")
+            with sk_p:
+                new_slskd_pass = st.text_input("slskd 비밀번호 (선택)", value=src_sec.get("slskd_password", ""), type="password", key="input_slskd_pass")
+            if "pending_slskd_dir" in st.session_state:
+                st.session_state.input_slskd_dir = st.session_state.pop("pending_slskd_dir")
+            elif "input_slskd_dir" not in st.session_state:
+                st.session_state.input_slskd_dir = st.session_state.get("slskd_download_dir", "")
+            new_slskd_dir = st.text_input(
+                "slskd 다운로드 폴더 경로 (비워두면 slskd에서 자동 탐색)",
+                key="input_slskd_dir",
+                placeholder="예: C:\\slskd\\downloads",
+            )
+            sc_b1, sc_b2 = st.columns(2)
+            with sc_b1:
+                if IS_DESKTOP and st.button("📂 slskd 폴더 선택", key="btn_pick_slskd_dir", use_container_width=True):
+                    picked_sd = pick_local_folder_dialog(st.session_state.get("slskd_download_dir", ""), title="slskd downloads 폴더 선택")
+                    if picked_sd:
+                        st.session_state.slskd_download_dir = picked_sd
+                        st.session_state.pending_slskd_dir = picked_sd
+                        save_desktop_settings()
+                        st.rerun()
+            with sc_b2:
+                if st.button("🔌 slskd 연결 테스트", key="btn_test_slskd", use_container_width=True):
+                    ok_s, msg_s, _ = SlskdClient(
+                        new_slskd_url, api_key=new_slskd_key, username=new_slskd_user, password=new_slskd_pass
+                    ).test_connection()
+                    if ok_s:
+                        st.success(msg_s)
+                    else:
+                        st.error(msg_s)
+
+            st.divider()
+            st.markdown("**2) Deezer HiFi / 320kbps 직접 다운로드 (`ARL` 쿠키)**")
+            new_dz_on = st.toggle(
+                "Deezer 직접 검색 · 무손실(FLAC)/320k 다운로드 활성화",
+                value=st.session_state.get("deezer_enabled", False),
+                key="toggle_deezer_enabled",
+                help="본인 Deezer 계정의 ARL 쿠키를 입력하면 YouTube를 거치지 않고 16-bit/44.1kHz FLAC 또는 320kbps MP3를 직접 받아 AIFF/FLAC/MP3로 저장합니다.",
+            )
+            new_dz_arl = st.text_input(
+                "Deezer ARL 쿠키 (브라우저 F12 → Application → Cookies → deezer.com → arl)",
+                value=src_sec.get("deezer_arl", ""),
+                type="password",
+                key="input_deezer_arl",
+            )
+            if st.button("🟣 Deezer 연결 테스트", key="btn_test_deezer", use_container_width=True):
+                ok_d, msg_d, _ = DeezerClient(new_dz_arl).test_connection()
+                if ok_d:
+                    st.success(msg_d)
+                else:
+                    st.error(msg_d)
+
+            st.divider()
+            st.markdown("**3) Qobuz · Tidal 무손실 URL 연동 (`streamrip` CLI)**")
+            if is_streamrip_available():
+                st.success("✅ `streamrip` (`rip`) 감지됨 — 검색창에 Qobuz / Tidal 트랙 링크를 붙여넣으면 무손실로 바로 AIFF/FLAC 추출됩니다.")
+            else:
+                st.caption("ℹ️ Qobuz/Tidal 링크를 직접 받으려면 터미널에서 `pip install streamrip` 후 `rip config open`으로 계정을 설정하세요.")
+
+            if st.button("💾 3단계 무손실 연동 설정 저장", type="primary", key="btn_save_stage3", use_container_width=True):
+                st.session_state.slskd_enabled = new_slskd_on
+                st.session_state.slskd_url = new_slskd_url.strip() or "http://127.0.0.1:5030"
+                st.session_state.slskd_download_dir = new_slskd_dir.strip()
+                st.session_state.deezer_enabled = new_dz_on
+                save_desktop_settings()
+                save_source_secrets(
+                    slskd_api_key=new_slskd_key,
+                    slskd_username=new_slskd_user,
+                    slskd_password=new_slskd_pass,
+                    deezer_arl=new_dz_arl,
+                )
+                st.success("✅ 무손실 음원 연동 설정이 저장되었습니다!")
+
+        if IS_DESKTOP:
 
             st.divider()
             st.markdown("**🚀 앱 자동 업데이트 (GitHub Releases)**")
@@ -2093,12 +2426,11 @@ elif st.session_state.current_view == "AI":
                 if ref_yt_link:
                     with st.spinner("🔗 YouTube 레퍼런스 영상 분석 중..."):
                         try:
-                            ydl_ref_opts = {'quiet': True, 'skip_download': True, 'retries': 5, 'socket_timeout': 20, 'source_address': '0.0.0.0', 'extractor_args': {'youtube': {'client': ['ios']}}, 'http_headers': {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'}}
-                            with yt_dlp.YoutubeDL(ydl_ref_opts) as ydl_ref:
-                                r_info = ydl_ref.extract_info(ref_yt_link, download=False)
-                                r_title, r_artist = r_info.get('title', ''), r_info.get('artist') or r_info.get('uploader', '')
-                                r_tags = ", ".join(r_info.get('tags', [])[:6]) if r_info.get('tags') else ""
-                                ref_info_context = f"\n- 기준 레퍼런스 곡: '{r_title}' (아티스트: {r_artist})\n- 태그: {r_tags}\n(이 곡의 장르, 질감, BPM 분위기와 결이 유사한 곡 선곡할 것)"
+                            ydl_ref_opts = {'quiet': True, 'skip_download': True, 'retries': 4, 'socket_timeout': 20, 'source_address': '0.0.0.0'}
+                            r_info, _ = extract_ytdlp_resilient(ref_yt_link, ydl_ref_opts, download=False, runtime_cfg=_get_source_runtime_cfg())
+                            r_title, r_artist = r_info.get('title', ''), r_info.get('artist') or r_info.get('uploader', '')
+                            r_tags = ", ".join(r_info.get('tags', [])[:6]) if r_info.get('tags') else ""
+                            ref_info_context = f"\n- 기준 레퍼런스 곡: '{r_title}' (아티스트: {r_artist})\n- 태그: {r_tags}\n(이 곡의 장르, 질감, BPM 분위기와 결이 유사한 곡 선곡할 것)"
                         except Exception as re_err: st.warning(f"레퍼런스 링크 분석 실패: {re_err}")
 
                 live_chart_context = ""
@@ -2416,9 +2748,10 @@ elif st.session_state.current_view == "AI":
                                         st.warning("미리듣기 연결에 실패했습니다.")
                                         
                             if st.button("🔎 검색/다운", key=f"mix_seq_search_{idx}", use_container_width=True):
-                                with st.spinner("검색 중..."):
+                                with st.spinner("멀티 소스 검색 중..."):
+                                    _cfg_s = _get_source_runtime_cfg()
                                     st.session_state.inline_search_target = f"curr_mix_{idx}"
-                                    st.session_state.inline_search_results = fetch_tracks('YouTube', t['name'])[:5]
+                                    st.session_state.inline_search_results = search_all_sources(t['name'], enabled_sources=_cfg_s["search_sources"], runtime_cfg=_cfg_s)[:6]
                                     st.session_state.inline_dl_status = {}
                                 st.rerun()
                         
@@ -2484,9 +2817,10 @@ elif st.session_state.current_view == "AI":
                                 st.warning("미리듣기 연결에 실패했습니다.")
                 with col_action:
                     if st.button("🔎 검색/다운", key=f"ai_track_search_{idx}", use_container_width=True):
-                        with st.spinner("검색 중..."):
+                        with st.spinner("멀티 소스 검색 중..."):
+                            _cfg_s = _get_source_runtime_cfg()
                             st.session_state.inline_search_target = f"curr_track_{idx}"
-                            st.session_state.inline_search_results = fetch_tracks('YouTube', search_query)[:5]
+                            st.session_state.inline_search_results = search_all_sources(search_query, enabled_sources=_cfg_s["search_sources"], runtime_cfg=_cfg_s)[:6]
                             st.session_state.inline_dl_status = {}
                         st.rerun()
                         
@@ -2635,9 +2969,10 @@ elif st.session_state.current_view == "AI":
                                                 st.warning("미리듣기 연결에 실패했습니다.")
                                                 
                                     if st.button("🔎 검색/다운", key=f"hm_search_{h_idx}_{hm_idx}", use_container_width=True):
-                                        with st.spinner("검색 중..."):
+                                        with st.spinner("멀티 소스 검색 중..."):
+                                            _cfg_s = _get_source_runtime_cfg()
                                             st.session_state.inline_search_target = f"hist_mix_{h_idx}_{hm_idx}"
-                                            st.session_state.inline_search_results = fetch_tracks('YouTube', hm_t['name'])[:5]
+                                            st.session_state.inline_search_results = search_all_sources(hm_t['name'], enabled_sources=_cfg_s["search_sources"], runtime_cfg=_cfg_s)[:6]
                                             st.session_state.inline_dl_status = {}
                                         st.rerun()
                                 
@@ -2689,9 +3024,10 @@ elif st.session_state.current_view == "AI":
                                         st.warning("재생 가능한 음원을 찾지 못했습니다.")
                         with col_t_dl:
                             if st.button("🔎 검색/다운", key=f"hist_dl_{h_idx}_{t_idx}", use_container_width=True):
-                                with st.spinner("검색 중..."):
+                                with st.spinner("멀티 소스 검색 중..."):
+                                    _cfg_s = _get_source_runtime_cfg()
                                     st.session_state.inline_search_target = f"hist_track_{h_idx}_{t_idx}"
-                                    st.session_state.inline_search_results = fetch_tracks('YouTube', h_search_query)[:5]
+                                    st.session_state.inline_search_results = search_all_sources(h_search_query, enabled_sources=_cfg_s["search_sources"], runtime_cfg=_cfg_s)[:6]
                                     st.session_state.inline_dl_status = {}
                                 st.rerun()
                                 
@@ -2711,8 +3047,12 @@ elif st.session_state.current_view == "Tracklist":
         if yt_link:
             with st.spinner("트랙리스트를 분석 중입니다..."):
                 try:
-                    with yt_dlp.YoutubeDL({'quiet': True, 'skip_download': True, 'source_address': '0.0.0.0', 'extractor_args': {'youtube': {'client': ['ios']}}, 'http_headers': {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'}}) as ydl:
-                        info = ydl.extract_info(yt_link, download=False)
+                    info, _ = extract_ytdlp_resilient(
+                        yt_link,
+                        {'quiet': True, 'skip_download': True, 'source_address': '0.0.0.0'},
+                        download=False,
+                        runtime_cfg=_get_source_runtime_cfg(),
+                    )
                     extracted = [ch.get('title') for ch in info['chapters']] if info.get('chapters') else ([m.strip() for m in re.findall(r'(?:(?:\d{1,2}:)?\d{1,2}:\d{2})\s*[-–—]?\s*(.+)', info.get('description', ''))] if info.get('description') else [])
                     if extracted:
                         st.session_state.extracted_tracks = extracted
@@ -2746,8 +3086,13 @@ elif st.session_state.current_view == "Tracklist":
                 from shazamio import Shazam
                 with st.spinner("AI 스캔 준비 중..."):
                     with tempfile.NamedTemporaryFile(delete=False, suffix=".m4a") as tmp_audio: tmp_path = tmp_audio.name
-                    with yt_dlp.YoutubeDL({'format': 'worstaudio/worst', 'outtmpl': tmp_path, 'quiet': True, 'source_address': '0.0.0.0', 'extractor_args': {'youtube': {'client': ['ios']}}, 'http_headers': {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1'}}) as ydl:
-                        duration = ydl.extract_info(yt_link, download=True).get('duration', 3600)
+                    _sh_info, _ = extract_ytdlp_resilient(
+                        yt_link,
+                        {'format': 'worstaudio/worst', 'outtmpl': tmp_path, 'quiet': True, 'source_address': '0.0.0.0'},
+                        download=True,
+                        runtime_cfg=_get_source_runtime_cfg(),
+                    )
+                    duration = (_sh_info or {}).get('duration', 3600)
                     async def scan_audio():
                         shazam, results, chunk = Shazam(), [], 180
                         scan_prog = st.progress(0.0, text="AI 스캔 시작...")
@@ -2820,25 +3165,15 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
             )
         return "".join(parts)
 
-    def _find_best_full_audio_candidate(track_query):
-        """Find best full-length YouTube/SoundCloud candidate for one-click extraction from DJ Pool results."""
-        cands = fetch_tracks("YouTube", track_query)
-        valid = [v for v in cands if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720]
-        non_vevo = [
-            v for v in valid
-            if "vevo" not in str(v.get("uploader", "")).lower()
-            and not str(v.get("uploader", "")).lower().endswith(" - topic")
-        ]
-        if non_vevo:
-            return non_vevo[0]
-        if valid:
-            return valid[0]
-        sc_cands = fetch_tracks("SoundCloud", track_query)
-        sc_valid = [
-            v for v in sc_cands
-            if v.get("url") and v.get("duration") and 60 <= v["duration"] <= 720 and not (29 <= v["duration"] <= 31)
-        ]
-        return sc_valid[0] if sc_valid else None
+    def _find_best_full_audio_candidates(track_query):
+        """Find ranked full-length candidates across all enabled Stage 1/2/3 sources for resilient fallback extraction."""
+        cfg = _get_source_runtime_cfg()
+        return find_ranked_candidates(
+            track_query,
+            enabled_sources=cfg.get("search_sources", DEFAULT_SEARCH_SOURCES),
+            runtime_cfg=cfg,
+            max_candidates=5,
+        )
 
     @st.fragment
     def _render_search_right_pane(split_mode):
@@ -2855,7 +3190,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
             is_pool_mode = st.session_state.get("search_mode", "track") == "genre_pool"
             with m_col1:
                 if st.button(
-                    "🔍 곡·링크 검색 (YouTube · SoundCloud)",
+                    "🔍 곡·링크 멀티 검색 (YT · SC · Bandcamp · Hearthis · 무손실)",
                     type="primary" if not is_pool_mode else "secondary",
                     use_container_width=True,
                     key="btn_search_mode_track",
@@ -3255,15 +3590,15 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                             st.session_state[f"_trig_pool_dl_{p_key}"] = False
                             active_f = st.session_state.active_format
                             target_codec = _format_to_codec(active_f)
-                            dl_prog = pool_prog_slot.progress(0.02, text="🔎 YouTube · SoundCloud 풀버전 자동 매칭 중...")
+                            dl_prog = pool_prog_slot.progress(0.02, text="🔎 멀티 소스(YT Music · SC · Bandcamp · 무손실) 자동 매칭 중...")
                             try:
-                                best_cand = _find_best_full_audio_candidate(t_title)
-                                if not best_cand:
+                                best_cands = _find_best_full_audio_candidates(t_title)
+                                if not best_cands:
                                     pool_prog_slot.empty()
                                     st.session_state.pool_dl_status[p_key] = "⚠️ 자동 매칭 실패 — [🔎 후보] 버튼으로 직접 검색해보세요."
                                     st.rerun(scope="fragment")
-                                clean_t, final_file_path, det, art_bytes = _extract_audio_with_progress(
-                                    best_cand["url"], target_codec, active_f, f"pool_{p_key}", st.session_state.local_dir, dl_prog
+                                clean_t, final_file_path, det, art_bytes = _extract_with_candidate_fallback(
+                                    best_cands, target_codec, active_f, f"pool_{p_key}", st.session_state.local_dir, dl_prog
                                 )
                                 badge_html = _format_analysis_badge(det)
                                 if os.path.exists(final_file_path):
@@ -3273,7 +3608,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                                             st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
                                         )
                                         art_note = ""
-                                        if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                        if st.session_state.get("save_artwork_file", False) and art_bytes:
                                             if _save_artwork_next_to_audio(art_bytes, saved_path):
                                                 art_note = " + 🖼️JPG"
                                         saved_name = os.path.basename(saved_path)
@@ -3288,7 +3623,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                                             "filename": f"{clean_t}.{target_codec}",
                                             "mime": _codec_to_mime(target_codec),
                                         }
-                                        if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                        if st.session_state.get("save_artwork_file", False) and art_bytes:
                                             st.session_state.setdefault("ready_art_downloads", {})[p_key] = {
                                                 "bytes": art_bytes,
                                                 "filename": f"{clean_t}.jpg",
@@ -3344,7 +3679,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
 
             with sc_form_col:
                 with st.form(key='search_form'):
-                    user_input = st.text_input("Search", label_visibility="collapsed", placeholder="곡명, 아티스트 또는 YouTube/SoundCloud 링크...", autocomplete="off", key="search_input_value")
+                    user_input = st.text_input("Search", label_visibility="collapsed", placeholder="곡명, 아티스트 또는 YouTube · SoundCloud · Bandcamp · Hearthis · Deezer · Qobuz · Tidal 링크...", autocomplete="off", key="search_input_value")
                     submit_button = st.form_submit_button(label="Search")
 
             if sc_clip_col is not None:
@@ -3357,6 +3692,31 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                         else:
                             st.warning("클립보드에 복사된 텍스트가 없습니다.")
 
+            # 멀티 음원 검색 소스 선택 바 (1~3단계 통합)
+            sel_src_pills = st.pills(
+                "검색 음원 소스",
+                options=ALL_PUBLIC_SEARCH_SOURCES,
+                selection_mode="multi",
+                default=[s for s in st.session_state.get("search_sources", DEFAULT_SEARCH_SOURCES) if s in ALL_PUBLIC_SEARCH_SOURCES],
+                key="search_sources_pills",
+                label_visibility="collapsed",
+            )
+            if sel_src_pills is not None and list(sel_src_pills) != list(st.session_state.get("search_sources", DEFAULT_SEARCH_SOURCES)):
+                st.session_state.search_sources = list(sel_src_pills) or list(DEFAULT_SEARCH_SOURCES)
+                save_desktop_settings()
+
+            _s3_badges = []
+            _cur_s3_cfg = _get_source_runtime_cfg()
+            if _cur_s3_cfg.get("slskd_enabled"):
+                _s3_badges.append("⚡ Soulseek(slskd) 활성")
+            if _cur_s3_cfg.get("deezer_enabled") and _cur_s3_cfg.get("deezer_arl"):
+                _s3_badges.append("🟣 Deezer HiFi 활성")
+            if _cur_s3_cfg.get("yt_cookies_file") or _cur_s3_cfg.get("yt_browser_cookies"):
+                _c_lbl = "cookies.txt" if _cur_s3_cfg.get("yt_cookies_file") else _cur_s3_cfg.get("yt_browser_cookies")
+                _s3_badges.append(f"🍪 쿠키 우회({_c_lbl})")
+            if _s3_badges:
+                st.caption(" · ".join(_s3_badges))
+
             do_search = submit_button or st.session_state.get('auto_search', False)
             if do_search:
                 st.session_state.auto_search = False
@@ -3366,50 +3726,22 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     st.session_state.page = 1
                     st.session_state.download_queue = []
                     st.session_state.download_status = {}
-                    with st.spinner("Searching tracks... Please wait!"):
+                    cfg_search = _get_source_runtime_cfg()
+                    active_sources = st.session_state.get("search_sources") or list(DEFAULT_SEARCH_SOURCES)
+                    with st.spinner("멀티 소스에서 음원 검색 중... (YT · SC · Bandcamp · Hearthis · 무손실)"):
                         if user_input.startswith(("http://", "https://")):
                             _pool_q, _pool_name = extract_query_from_dj_pool_url(user_input)
                             if _pool_name:
                                 if _pool_q:
-                                    st.info(f"🔎 {_pool_name} 링크에서 곡명 자동 추출: **{_pool_q}** → YouTube · SoundCloud 공개 음원 매칭 검색")
-                                    combined_entries = []
-                                    with concurrent.futures.ThreadPoolExecutor() as executor:
-                                        yt_future = executor.submit(fetch_tracks, 'YouTube', _pool_q)
-                                        sc_future = executor.submit(fetch_tracks, 'SoundCloud', _pool_q)
-                                        combined_entries.extend(yt_future.result())
-                                        combined_entries.extend(sc_future.result())
-                                    filtered_entries = []
-                                    for video in combined_entries:
-                                        duration = video.get('duration')
-                                        platform = video.get('platform', '')
-                                        uploader = str(video.get('uploader', '')).lower()
-                                        if duration is not None and duration > 0 and duration < 900 and video.get('url'):
-                                            if platform == 'SoundCloud' and 29 <= duration <= 31: continue
-                                            if platform == 'YouTube' and ('vevo' in uploader or uploader.endswith(' - topic')): continue
-                                            filtered_entries.append(video)
+                                    st.info(f"🔎 {_pool_name} 링크에서 곡명 자동 추출: **{_pool_q}** → 멀티 소스 음원 매칭 검색")
+                                    filtered_entries = search_all_sources(_pool_q, enabled_sources=active_sources, runtime_cfg=cfg_search)
                                 else:
                                     st.warning(f"{_pool_name} 목록/메인 주소에서는 개별 곡명을 추출할 수 없습니다. 개별 트랙 URL이나 곡명을 복사해 검색해주세요.")
                                     filtered_entries = []
                             else:
                                 filtered_entries = fetch_direct_url(user_input)
                         else:
-                            combined_entries = []
-                            with concurrent.futures.ThreadPoolExecutor() as executor:
-                                yt_future = executor.submit(fetch_tracks, 'YouTube', user_input)
-                                sc_future = executor.submit(fetch_tracks, 'SoundCloud', user_input)
-                                combined_entries.extend(yt_future.result())
-                                combined_entries.extend(sc_future.result())
-
-                            filtered_entries = []
-                            for video in combined_entries:
-                                duration = video.get('duration')
-                                platform = video.get('platform', '')
-                                uploader = str(video.get('uploader', '')).lower()
-                                
-                                if duration is not None and duration > 0 and duration < 900 and video.get('url'):
-                                    if platform == 'SoundCloud' and 29 <= duration <= 31: continue
-                                    if platform == 'YouTube' and ('vevo' in uploader or uploader.endswith(' - topic')): continue
-                                    filtered_entries.append(video)
+                            filtered_entries = search_all_sources(user_input, enabled_sources=active_sources, runtime_cfg=cfg_search)
 
                         st.session_state.search_results = filtered_entries
                         st.session_state.active_preview = None
@@ -3493,14 +3825,12 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     time_str = f"{int(duration) // 60}:{int(duration) % 60:02d}" if duration else "미상"
                     size_str = _estimate_size_mb(duration, st.session_state.active_format)
                     platform = video.get('platform', 'Unknown')
-                    
-                    sc_icon = f'<svg height="15" width="24" viewBox="0 0 24 24" style="fill: {C_WARN}; vertical-align: middle; margin-right: 6px;"><path d="M19.36 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.64-4.96z"/></svg>'
-                    platform_html = yt_icon if platform == 'YouTube' else sc_icon
+                    platform_html, q_badge_html = _platform_badge_html(platform, video.get('quality_hint', ''))
 
                     if split_mode:
                         st.markdown(
-                            f"<div style='margin-bottom:4px;'>{platform_html} "
-                            f"<span style='color:{C_TEXT_MAIN}; font-weight:700; font-size:13.5px;'>{video.get('title')}</span> "
+                            f"<div style='margin-bottom:4px;'>{platform_html}"
+                            f"<span style='color:{C_TEXT_MAIN}; font-weight:700; font-size:13.5px;'>{video.get('title')}</span>{q_badge_html} "
                             f"<span class='format-badge'>{st.session_state.active_format}</span><br>"
                             f"<span style='color:{C_TEXT_DARK}; font-size:12px; margin-left:24px;'>{video.get('uploader', '정보 없음')} · {time_str} · {size_str}</span></div>",
                             unsafe_allow_html=True,
@@ -3509,7 +3839,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                     else:
                         col_info, col_meta, col_actions = st.columns([4, 3, 5])
                         with col_info:
-                            st.markdown(f"{platform_html} <span style='color: {C_TEXT_MAIN}; font-weight: 600;'>{video.get('title')}</span> <span class='format-badge'>{st.session_state.active_format}</span>", unsafe_allow_html=True)
+                            st.markdown(f"{platform_html}<span style='color: {C_TEXT_MAIN}; font-weight: 600;'>{video.get('title')}</span>{q_badge_html} <span class='format-badge'>{st.session_state.active_format}</span>", unsafe_allow_html=True)
                             st.markdown(f"<span style='color: {C_TEXT_DARK}; font-size: 14px; margin-left: 26px;'>{video.get('uploader', '정보 없음')}</span>", unsafe_allow_html=True)
                         with col_meta:
                             m1, m2, m3 = st.columns(3)
@@ -3523,7 +3853,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                         if st.button("▶ Play", key=f"preview_{dl_key}", help="Instant Preview", use_container_width=True):
                             with st.spinner("미리듣기 스트림 준비 중..."):
                                 try:
-                                    p_data, p_mime = resolve_playable_preview(video['url'], platform)
+                                    p_data, p_mime = resolve_playable_preview(video['url'], platform, track_item=video)
                                     if p_data:
                                         st.session_state.active_preview = i
                                         st.session_state.preview_url = p_data
@@ -3596,7 +3926,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                         dl_prog = main_prog_slot.progress(0.0, text="⏳ 오디오 추출 준비 중...")
                         try:
                             clean_t, final_file_path, det, art_bytes = _extract_audio_with_progress(
-                                video['url'], target_codec, active_f, f"main_{dl_key}", st.session_state.local_dir, dl_prog
+                                video, target_codec, active_f, f"main_{dl_key}", st.session_state.local_dir, dl_prog
                             )
                             badge_html = _format_analysis_badge(det)
                             if os.path.exists(final_file_path):
@@ -3606,7 +3936,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                                         st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR)
                                     )
                                     art_note = ""
-                                    if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                    if st.session_state.get("save_artwork_file", False) and art_bytes:
                                         if _save_artwork_next_to_audio(art_bytes, saved_path):
                                             art_note = " + 🖼️JPG"
                                     saved_name = os.path.basename(saved_path)
@@ -3621,7 +3951,7 @@ elif st.session_state.current_view in ["Search", "Bookmarks"]:
                                         "filename": f"{clean_t}.{target_codec}",
                                         "mime": _codec_to_mime(target_codec)
                                     }
-                                    if st.session_state.get("save_artwork_file", True) and art_bytes:
+                                    if st.session_state.get("save_artwork_file", False) and art_bytes:
                                         st.session_state.setdefault("ready_art_downloads", {})[dl_key] = {
                                             "bytes": art_bytes,
                                             "filename": f"{clean_t}.jpg"

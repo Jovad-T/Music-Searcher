@@ -68,6 +68,26 @@ def write_json_store(name, data):
         return False
 
 
+DEFAULT_SEARCH_SOURCES = [
+    "YouTube",
+    "YouTube Music",
+    "SoundCloud",
+    "Bandcamp",
+    "Hearthis",
+]
+
+ALL_PUBLIC_SEARCH_SOURCES = [
+    "YouTube",
+    "YouTube Music",
+    "SoundCloud",
+    "Bandcamp",
+    "Hearthis",
+    "Mixcloud",
+    "Dailymotion",
+    "Bilibili",
+]
+
+
 def load_desktop_settings():
     defaults = {
         "app_theme": "Dark",
@@ -75,13 +95,30 @@ def load_desktop_settings():
         "direct_save": True,
         "auto_analyze": True,
         "embed_artwork": True,
-        "save_artwork_file": True,
+        "save_artwork_file": False,
+        "artwork_optin_v297": True,
         "auto_update": True,
         "save_dir": DEFAULT_DESKTOP_SAVE_DIR,
+        "yt_browser_cookies": "",
+        "yt_cookies_file": "",
+        "yt_include_official": True,
+        "search_sources": list(DEFAULT_SEARCH_SOURCES),
+        "slskd_enabled": False,
+        "slskd_url": "http://127.0.0.1:5030",
+        "slskd_download_dir": "",
+        "deezer_enabled": False,
+        "streamrip_enabled": False,
     }
     saved = read_json_store("settings", {})
     if isinstance(saved, dict):
+        migrated_optin = bool(saved.get("artwork_optin_v297"))
         defaults.update(saved)
+        # v2.9.7 Option A migration: standalone .jpg artwork is opt-in by default
+        if not migrated_optin:
+            defaults["save_artwork_file"] = False
+            defaults["artwork_optin_v297"] = True
+        if not isinstance(defaults.get("search_sources"), list) or not defaults["search_sources"]:
+            defaults["search_sources"] = list(DEFAULT_SEARCH_SOURCES)
     return defaults
 
 
@@ -96,11 +133,50 @@ def save_desktop_settings():
             "direct_save": st.session_state.get("desktop_direct_save", True),
             "auto_analyze": st.session_state.get("desktop_auto_analyze", True),
             "embed_artwork": st.session_state.get("embed_artwork", True),
-            "save_artwork_file": st.session_state.get("save_artwork_file", True),
+            "save_artwork_file": st.session_state.get("save_artwork_file", False),
+            "artwork_optin_v297": True,
             "auto_update": st.session_state.get("desktop_auto_update", True),
             "save_dir": st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR),
+            "yt_browser_cookies": st.session_state.get("yt_browser_cookies", ""),
+            "yt_cookies_file": st.session_state.get("yt_cookies_file", ""),
+            "yt_include_official": st.session_state.get("yt_include_official", True),
+            "search_sources": st.session_state.get("search_sources", list(DEFAULT_SEARCH_SOURCES)),
+            "slskd_enabled": st.session_state.get("slskd_enabled", False),
+            "slskd_url": st.session_state.get("slskd_url", "http://127.0.0.1:5030"),
+            "slskd_download_dir": st.session_state.get("slskd_download_dir", ""),
+            "deezer_enabled": st.session_state.get("deezer_enabled", False),
+            "streamrip_enabled": st.session_state.get("streamrip_enabled", False),
         },
     )
+
+
+def load_source_secrets():
+    saved = read_json_store("source_auth", {}) if IS_DESKTOP else {}
+    ss = st.session_state if st is not None else {}
+    return {
+        "slskd_api_key": ss.get("saved_slskd_api_key", "") or saved.get("slskd_api_key", ""),
+        "slskd_username": ss.get("saved_slskd_username", "") or saved.get("slskd_username", ""),
+        "slskd_password": ss.get("saved_slskd_password", "") or saved.get("slskd_password", ""),
+        "deezer_arl": ss.get("saved_deezer_arl", "") or saved.get("deezer_arl", ""),
+    }
+
+
+def save_source_secrets(slskd_api_key=None, slskd_username=None, slskd_password=None, deezer_arl=None):
+    cur = load_source_secrets()
+    data = {
+        "slskd_api_key": cur["slskd_api_key"] if slskd_api_key is None else str(slskd_api_key).strip(),
+        "slskd_username": cur["slskd_username"] if slskd_username is None else str(slskd_username).strip(),
+        "slskd_password": cur["slskd_password"] if slskd_password is None else str(slskd_password).strip(),
+        "deezer_arl": cur["deezer_arl"] if deezer_arl is None else str(deezer_arl).strip(),
+    }
+    if st is not None:
+        st.session_state.saved_slskd_api_key = data["slskd_api_key"]
+        st.session_state.saved_slskd_username = data["slskd_username"]
+        st.session_state.saved_slskd_password = data["slskd_password"]
+        st.session_state.saved_deezer_arl = data["deezer_arl"]
+    if IS_DESKTOP:
+        write_json_store("source_auth", data)
+    return True
 
 
 def load_api_keys():

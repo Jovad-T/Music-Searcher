@@ -49,7 +49,7 @@ if ($LASTEXITCODE -ne 0) { throw "get-pip.py failed with exit code $LASTEXITCODE
 Write-Output "Installing Python dependencies into bundled runtime..."
 $packages = @(
     "streamlit",
-    "yt-dlp",
+    "yt-dlp[default]",
     "librosa",
     "numpy",
     "onnxruntime",
@@ -58,7 +58,9 @@ $packages = @(
     "google-genai",
     "shazamio",
     "nest-asyncio",
-    "soundfile"
+    "soundfile",
+    "Pillow",
+    "cryptography"
 )
 & $pyExe -m pip install --no-cache-dir --no-warn-script-location @packages
 if ($LASTEXITCODE -ne 0) { throw "pip install failed with exit code $LASTEXITCODE" }
