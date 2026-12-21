@@ -9,13 +9,14 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Music Searcher")]
 [assembly: AssemblyProduct("Music Searcher")]
-[assembly: AssemblyVersion("2.9.3.0")]
-[assembly: AssemblyFileVersion("2.9.3.0")]
+[assembly: AssemblyVersion("2.9.4.0")]
+[assembly: AssemblyFileVersion("2.9.4.0")]
 
 namespace MusicSearcherLauncher
 {
@@ -233,15 +234,147 @@ namespace MusicSearcherLauncher
         }
     }
 
+    internal sealed class UpdateDownloadForm : Form
+    {
+        private readonly Label _titleLabel;
+        private readonly Label _statusLabel;
+        private readonly ProgressBar _progressBar;
+        private readonly Button _cancelButton;
+        public volatile bool Cancelled;
+
+        public UpdateDownloadForm(string versionTag)
+        {
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ControlBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(430, 168);
+            BackColor = Color.FromArgb(11, 12, 14);
+            TopMost = true;
+            ShowInTaskbar = true;
+            Text = "Music Searcher 자동 업데이트";
+
+            try
+            {
+                Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            }
+            catch { }
+
+            _titleLabel = new Label
+            {
+                Text = "MUSIC SEARCHER " + versionTag + " 업데이트",
+                ForeColor = Color.FromArgb(1, 255, 149),
+                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Dock = DockStyle.Top,
+                Height = 46,
+                Padding = new Padding(0, 10, 0, 0)
+            };
+
+            _statusLabel = new Label
+            {
+                Text = "GitHub에서 최신 설치 파일을 다운로드 중입니다...",
+                ForeColor = Color.FromArgb(203, 213, 225),
+                Font = new Font("Malgun Gothic", 9.5f, FontStyle.Regular),
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Dock = DockStyle.Top,
+                Height = 32
+            };
+
+            _progressBar = new ProgressBar
+            {
+                Style = ProgressBarStyle.Continuous,
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Height = 14,
+                Width = 370,
+                Left = 30,
+                Top = 88
+            };
+
+            _cancelButton = new Button
+            {
+                Text = "취소",
+                ForeColor = Color.FromArgb(226, 232, 240),
+                BackColor = Color.FromArgb(30, 36, 48),
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Malgun Gothic", 9.0f, FontStyle.Bold),
+                Width = 96,
+                Height = 30,
+                Left = 167,
+                Top = 120
+            };
+            _cancelButton.FlatAppearance.BorderColor = Color.FromArgb(56, 66, 82);
+            _cancelButton.Click += (s, e) =>
+            {
+                Cancelled = true;
+                _cancelButton.Enabled = false;
+                _statusLabel.Text = "다운로드를 취소하는 중...";
+            };
+
+            Controls.Add(_cancelButton);
+            Controls.Add(_progressBar);
+            Controls.Add(_statusLabel);
+            Controls.Add(_titleLabel);
+
+            Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Color.FromArgb(1, 255, 149), 2))
+                {
+                    e.Graphics.DrawRectangle(pen, 1, 1, ClientSize.Width - 2, ClientSize.Height - 2);
+                }
+            };
+        }
+
+        public void SetProgress(int percent, string statusText)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action<int, string>(SetProgress), percent, statusText); } catch { }
+                return;
+            }
+            int clamped = Math.Max(0, Math.Min(100, percent));
+            _progressBar.Value = clamped;
+            _statusLabel.Text = statusText;
+        }
+    }
+
+    internal sealed class ReleaseInfo
+    {
+        public string Version;
+        public string TagName;
+        public string DownloadUrl;
+        public string AssetName;
+    }
+
     internal static class Program
     {
         private const string MutexName = "Local\\MusicSearcherDesktopApp_v1";
+        private const string GitHubLatestReleaseApi = "https://api.github.com/repos/Jovad-T/Music-Searcher/releases/latest";
 
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+
+            bool skipUpdate = false;
+            if (args != null)
+            {
+                foreach (string a in args)
+                {
+                    if (string.Equals(a, "--skip-update", StringComparison.OrdinalIgnoreCase))
+                    {
+                        skipUpdate = true;
+                        break;
+                    }
+                }
+            }
 
             bool createdNew;
             using (var mutex = new Mutex(true, MutexName, out createdNew))
@@ -252,11 +385,11 @@ namespace MusicSearcherLauncher
                     return;
                 }
 
-                RunApp();
+                RunApp(skipUpdate);
             }
         }
 
-        private static void RunApp()
+        private static void RunApp(bool skipUpdate)
         {
             string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             string appPy = Path.Combine(baseDir, "app.py");
@@ -268,6 +401,15 @@ namespace MusicSearcherLauncher
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
                 return;
+            }
+
+            // Check GitHub Releases for a newer version before launching Streamlit
+            if (!skipUpdate && IsAutoUpdateEnabled())
+            {
+                if (TryAutoUpdateFromGitHub(baseDir, appPy))
+                {
+                    return;
+                }
             }
 
             string pythonExe = FindPythonExecutable(baseDir);
@@ -797,6 +939,330 @@ namespace MusicSearcherLauncher
                 }
                 NativeMethods.SetForegroundWindow(hWnd);
             }
+        }
+
+        private static bool IsAutoUpdateEnabled()
+        {
+            try
+            {
+                string settingsPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "MusicSearcher",
+                    "data",
+                    "settings.json");
+                if (!File.Exists(settingsPath)) return true;
+                string txt = File.ReadAllText(settingsPath, Encoding.UTF8);
+                Match m = Regex.Match(txt, "\"auto_update\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+                if (m.Success)
+                {
+                    return string.Equals(m.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        private static string GetCurrentVersionString(string appPyPath)
+        {
+            string best = "0.0.0";
+            try
+            {
+                Version asmVer = Assembly.GetExecutingAssembly().GetName().Version;
+                if (asmVer != null)
+                {
+                    best = string.Format("{0}.{1}.{2}", asmVer.Major, asmVer.Minor, Math.Max(0, asmVer.Build));
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (File.Exists(appPyPath))
+                {
+                    string head = File.ReadAllText(appPyPath, Encoding.UTF8);
+                    Match m = Regex.Match(head, "^\\s*APP_VERSION\\s*=\\s*[\"']([^\"']+)[\"']", RegexOptions.Multiline);
+                    if (m.Success)
+                    {
+                        string pyVer = m.Groups[1].Value.Trim();
+                        if (CompareSemVer(pyVer, best) > 0) best = pyVer;
+                    }
+                }
+            }
+            catch { }
+
+            return best;
+        }
+
+        private static int[] ParseSemVer(string raw)
+        {
+            string s = (raw ?? "").Trim().TrimStart('v', 'V');
+            Match m = Regex.Match(s, @"(\d+)(?:\.(\d+))?(?:\.(\d+))?");
+            if (!m.Success) return new[] { 0, 0, 0 };
+            int a = int.Parse(m.Groups[1].Value);
+            int b = m.Groups[2].Success ? int.Parse(m.Groups[2].Value) : 0;
+            int c = m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0;
+            return new[] { a, b, c };
+        }
+
+        private static int CompareSemVer(string left, string right)
+        {
+            int[] l = ParseSemVer(left);
+            int[] r = ParseSemVer(right);
+            for (int i = 0; i < 3; i++)
+            {
+                if (l[i] != r[i]) return l[i].CompareTo(r[i]);
+            }
+            return 0;
+        }
+
+        private static ReleaseInfo FetchLatestGitHubRelease(string currentVersion)
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
+                var req = (HttpWebRequest)WebRequest.Create(GitHubLatestReleaseApi);
+                req.UserAgent = "MusicSearcher-Desktop/" + currentVersion;
+                req.Accept = "application/vnd.github+json";
+                req.Timeout = 4000;
+                req.ReadWriteTimeout = 4000;
+
+                string json;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    json = sr.ReadToEnd();
+                }
+
+                Match tagMatch = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+                if (!tagMatch.Success) return null;
+                string tagName = tagMatch.Groups[1].Value.Trim();
+                string latestVer = tagName.TrimStart('v', 'V');
+
+                // Find MusicSearcher-Setup-*.exe download URL in assets
+                Match urlMatch = Regex.Match(
+                    json,
+                    "\"browser_download_url\"\\s*:\\s*\"(https://[^\"]*MusicSearcher-Setup-[^\"]+\\.exe)\"",
+                    RegexOptions.IgnoreCase);
+                if (!urlMatch.Success) return null;
+
+                string dlUrl = urlMatch.Groups[1].Value;
+                string assetName = Path.GetFileName(new Uri(dlUrl).AbsolutePath);
+                if (string.IsNullOrEmpty(assetName)) assetName = "MusicSearcher-Setup-" + latestVer + ".exe";
+
+                return new ReleaseInfo
+                {
+                    TagName = tagName,
+                    Version = latestVer,
+                    DownloadUrl = dlUrl,
+                    AssetName = assetName
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static bool TryAutoUpdateFromGitHub(string baseDir, string appPy)
+        {
+            string currentVer = GetCurrentVersionString(appPy);
+            ReleaseInfo rel = FetchLatestGitHubRelease(currentVer);
+            if (rel == null || CompareSemVer(rel.Version, currentVer) <= 0)
+            {
+                return false;
+            }
+
+            DialogResult ans = MessageBox.Show(
+                string.Format(
+                    "새로운 버전({0})이 GitHub에 출시되었습니다!\n(현재 버전: v{1})\n\n지금 자동으로 다운로드하고 업데이트하시겠습니까?\n(업데이트 설치 후 앱이 자동으로 다시 실행됩니다.)",
+                    rel.TagName, currentVer),
+                "Music Searcher 자동 업데이트",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Information);
+
+            if (ans != DialogResult.Yes)
+            {
+                return false;
+            }
+
+            string updatesDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MusicSearcher",
+                "updates");
+            Directory.CreateDirectory(updatesDir);
+
+            string destExe = Path.Combine(updatesDir, rel.AssetName);
+            string partExe = destExe + ".part";
+            bool downloadOk = false;
+            string downloadErr = null;
+
+            UpdateDownloadForm dlForm = null;
+            var formReady = new ManualResetEventSlim(false);
+            var uiThread = new Thread(() =>
+            {
+                dlForm = new UpdateDownloadForm(rel.TagName);
+                dlForm.Shown += (s, e) => formReady.Set();
+                Application.Run(dlForm);
+            });
+            uiThread.SetApartmentState(ApartmentState.STA);
+            uiThread.IsBackground = true;
+            uiThread.Start();
+            formReady.Wait(2000);
+
+            try
+            {
+                if (File.Exists(partExe)) File.Delete(partExe);
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
+                var req = (HttpWebRequest)WebRequest.Create(rel.DownloadUrl);
+                req.UserAgent = "MusicSearcher-Desktop/" + currentVer;
+                req.Timeout = 20000;
+                req.ReadWriteTimeout = 30000;
+
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var netStream = resp.GetResponseStream())
+                using (var fs = new FileStream(partExe, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    long totalBytes = resp.ContentLength;
+                    byte[] buffer = new byte[65536];
+                    long received = 0;
+                    int lastPct = -1;
+                    int read;
+                    while ((read = netStream.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        if (dlForm != null && dlForm.Cancelled)
+                        {
+                            throw new OperationCanceledException();
+                        }
+                        fs.Write(buffer, 0, read);
+                        received += read;
+                        if (totalBytes > 0)
+                        {
+                            int pct = (int)((received * 100L) / totalBytes);
+                            if (pct != lastPct)
+                            {
+                                lastPct = pct;
+                                string msg = string.Format(
+                                    "다운로드 중... {0:0.1} MB / {1:0.1} MB ({2}%)",
+                                    received / (1024.0 * 1024.0),
+                                    totalBytes / (1024.0 * 1024.0),
+                                    pct);
+                                if (dlForm != null) dlForm.SetProgress(pct, msg);
+                            }
+                        }
+                    }
+                }
+
+                var fi = new FileInfo(partExe);
+                if (fi.Exists && fi.Length > 10L * 1024L * 1024L)
+                {
+                    if (File.Exists(destExe)) File.Delete(destExe);
+                    File.Move(partExe, destExe);
+                    downloadOk = true;
+                }
+                else
+                {
+                    downloadErr = "다운로드된 설치 파일이 손상되었거나 크기가 비정상적입니다.";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                downloadErr = null;
+                try { if (File.Exists(partExe)) File.Delete(partExe); } catch { }
+            }
+            catch (Exception ex)
+            {
+                downloadErr = ex.Message;
+                try { if (File.Exists(partExe)) File.Delete(partExe); } catch { }
+            }
+
+            if (!downloadOk)
+            {
+                CloseFormSafe(dlForm);
+                if (!string.IsNullOrEmpty(downloadErr))
+                {
+                    MessageBox.Show(
+                        "자동 업데이트 다운로드에 실패해 기존 버전으로 실행합니다.\n원인: " + downloadErr,
+                        "Music Searcher",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+                return false;
+            }
+
+            if (dlForm != null) dlForm.SetProgress(100, "업데이트 설치를 시작합니다... 완료 후 자동 재실행됩니다.");
+            Thread.Sleep(500);
+
+            try
+            {
+                string defaultInstallDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Programs",
+                    "MusicSearcher");
+                // Do not overwrite a git development working tree; install to standard Programs folder instead
+                string targetInstallDir = Directory.Exists(Path.Combine(baseDir, ".git")) ? defaultInstallDir : baseDir;
+
+                string psScriptPath = Path.Combine(Path.GetTempPath(), "ms_apply_update_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".ps1");
+                string escSetup = destExe.Replace("'", "''");
+                string escInst = targetInstallDir.Replace("'", "''");
+                string psBody =
+                    "Start-Sleep -Seconds 2\r\n" +
+                    "$setup = '" + escSetup + "'\r\n" +
+                    "$inst = '" + escInst + "'\r\n" +
+                    "try {\r\n" +
+                    "    Start-Process -FilePath $setup -ArgumentList \"/S /D=$inst\" -Wait\r\n" +
+                    "    Start-Sleep -Seconds 1\r\n" +
+                    "    $exe = Join-Path $inst 'MusicSearcher.exe'\r\n" +
+                    "    if (Test-Path $exe) {\r\n" +
+                    "        Start-Process -FilePath $exe -ArgumentList '--skip-update' -WorkingDirectory $inst\r\n" +
+                    "    }\r\n" +
+                    "} finally {\r\n" +
+                    "    Remove-Item -Force -ErrorAction SilentlyContinue $setup\r\n" +
+                    "    Remove-Item -Force -ErrorAction SilentlyContinue $PSCommandPath\r\n" +
+                    "}\r\n";
+
+                File.WriteAllText(psScriptPath, psBody, new UTF8Encoding(true));
+
+                var updPsi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + psScriptPath + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                Process.Start(updPsi);
+                CloseFormSafe(dlForm);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                CloseFormSafe(dlForm);
+                MessageBox.Show(
+                    "업데이트 설치 실행에 실패했습니다:\n" + ex.Message,
+                    "Music Searcher",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return false;
+            }
+        }
+
+        private static void CloseFormSafe(Form f)
+        {
+            if (f == null || f.IsDisposed) return;
+            try
+            {
+                if (f.InvokeRequired)
+                {
+                    f.BeginInvoke(new Action(() =>
+                    {
+                        try { f.Close(); } catch { }
+                    }));
+                }
+                else
+                {
+                    f.Close();
+                }
+            }
+            catch { }
         }
 
         private static void KillProcessTree(Process proc)

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -66,6 +67,7 @@ def load_desktop_settings():
         "auto_analyze": True,
         "embed_artwork": True,
         "save_artwork_file": True,
+        "auto_update": True,
         "save_dir": DEFAULT_DESKTOP_SAVE_DIR,
     }
     saved = read_json_store("settings", {})
@@ -86,6 +88,7 @@ def save_desktop_settings():
             "auto_analyze": st.session_state.get("desktop_auto_analyze", True),
             "embed_artwork": st.session_state.get("embed_artwork", True),
             "save_artwork_file": st.session_state.get("save_artwork_file", True),
+            "auto_update": st.session_state.get("desktop_auto_update", True),
             "save_dir": st.session_state.get("desktop_save_dir", DEFAULT_DESKTOP_SAVE_DIR),
         },
     )
@@ -614,3 +617,156 @@ if ($browser) {
         return True
     except Exception:
         return False
+
+
+GITHUB_REPO = "Jovad-T/Music-Searcher"
+
+
+def _parse_semver_tuple(ver_str):
+    s = str(ver_str or "").strip().lstrip("vV")
+    m = re.search(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?", s)
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+def check_github_latest_release(current_version):
+    """Query GitHub Releases latest endpoint and compare with current_version."""
+    import requests as _req
+
+    res = {
+        "has_update": False,
+        "current_version": str(current_version or "0.0.0").lstrip("vV"),
+        "latest_version": "",
+        "tag_name": "",
+        "download_url": "",
+        "asset_name": "",
+        "release_url": f"https://github.com/{GITHUB_REPO}/releases",
+        "notes": "",
+        "error": "",
+    }
+    try:
+        r = _req.get(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+            headers={
+                "User-Agent": f"MusicSearcher-Desktop/{res['current_version']}",
+                "Accept": "application/vnd.github+json",
+            },
+            timeout=6,
+        )
+        if r.status_code != 200:
+            res["error"] = f"GitHub API 응답 오류 (HTTP {r.status_code})"
+            return res
+        data = r.json() or {}
+        tag = str(data.get("tag_name") or "").strip()
+        latest_ver = tag.lstrip("vV")
+        res["tag_name"] = tag
+        res["latest_version"] = latest_ver
+        res["release_url"] = data.get("html_url") or res["release_url"]
+        res["notes"] = str(data.get("body") or "").strip()
+
+        for asset in (data.get("assets") or []):
+            name = str(asset.get("name") or "")
+            url = str(asset.get("browser_download_url") or "")
+            if name.lower().startswith("musicsearcher-setup-") and name.lower().endswith(".exe") and url:
+                res["asset_name"] = name
+                res["download_url"] = url
+                break
+
+        if latest_ver and _parse_semver_tuple(latest_ver) > _parse_semver_tuple(res["current_version"]):
+            res["has_update"] = True
+    except Exception as ex:
+        res["error"] = str(ex)
+    return res
+
+
+def download_and_apply_windows_update(download_url, asset_name, app_dir, progress_cb=None):
+    """Download the Windows NSIS installer and hand off silent upgrade + auto-relaunch."""
+    import tempfile
+    import uuid
+    import requests as _req
+
+    if os.name != "nt" or not download_url:
+        return False, "Windows 데스크톱 환경에서만 자동 업데이트를 실행할 수 있습니다."
+
+    updates_dir = os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+        "MusicSearcher",
+        "updates",
+    )
+    os.makedirs(updates_dir, exist_ok=True)
+    safe_name = re.sub(r'[\\*?:"<>|/]', "", str(asset_name or "MusicSearcher-Setup.exe")).strip() or "MusicSearcher-Setup.exe"
+    dest_exe = os.path.join(updates_dir, safe_name)
+    part_exe = dest_exe + ".part"
+
+    try:
+        with _req.get(download_url, stream=True, timeout=(15, 60), headers={"User-Agent": "MusicSearcher-Desktop"}) as r:
+            if r.status_code != 200:
+                return False, f"다운로드 실패 (HTTP {r.status_code})"
+            total = int(r.headers.get("Content-Length") or 0)
+            received = 0
+            with open(part_exe, "wb") as f:
+                for chunk in r.iter_content(chunk_size=131072):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    received += len(chunk)
+                    if progress_cb and total > 0:
+                        frac = min(1.0, received / total)
+                        progress_cb(
+                            frac,
+                            f"⬇️ 다운로드 중... {received / (1024 * 1024):.1f} MB / {total / (1024 * 1024):.1f} MB ({int(frac * 100)}%)",
+                        )
+        if not os.path.exists(part_exe) or os.path.getsize(part_exe) < 10 * 1024 * 1024:
+            try:
+                os.remove(part_exe)
+            except Exception:
+                pass
+            return False, "다운로드된 설치 파일 크기가 비정상적입니다."
+
+        if os.path.exists(dest_exe):
+            os.remove(dest_exe)
+        os.replace(part_exe, dest_exe)
+
+        default_inst = os.path.join(
+            os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+            "Programs",
+            "MusicSearcher",
+        )
+        # Never overwrite a git source repo; install to default Programs dir if launched from repo
+        target_inst = default_inst if os.path.isdir(os.path.join(app_dir, ".git")) else app_dir
+
+        ps_path = os.path.join(tempfile.gettempdir(), f"ms_apply_update_{uuid.uuid4().hex[:8]}.ps1")
+        esc_setup = dest_exe.replace("'", "''")
+        esc_inst = target_inst.replace("'", "''")
+        ps_body = (
+            "Start-Sleep -Seconds 2\r\n"
+            f"$setup = '{esc_setup}'\r\n"
+            f"$inst = '{esc_inst}'\r\n"
+            "try {\r\n"
+            "    Start-Process -FilePath $setup -ArgumentList \"/S /D=$inst\" -Wait\r\n"
+            "    Start-Sleep -Seconds 1\r\n"
+            "    $exe = Join-Path $inst 'MusicSearcher.exe'\r\n"
+            "    if (Test-Path $exe) {\r\n"
+            "        Start-Process -FilePath $exe -ArgumentList '--skip-update' -WorkingDirectory $inst\r\n"
+            "    }\r\n"
+            "} finally {\r\n"
+            "    Remove-Item -Force -ErrorAction SilentlyContinue $setup\r\n"
+            "    Remove-Item -Force -ErrorAction SilentlyContinue $PSCommandPath\r\n"
+            "}\r\n"
+        )
+        with open(ps_path, "w", encoding="utf-8-sig") as pf:
+            pf.write(ps_body)
+
+        subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps_path],
+            creationflags=SUBPROCESS_FLAGS | getattr(subprocess, "DETACHED_PROCESS", 0),
+        )
+        return True, target_inst
+    except Exception as ex:
+        try:
+            if os.path.exists(part_exe):
+                os.remove(part_exe)
+        except Exception:
+            pass
+        return False, str(ex)

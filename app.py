@@ -38,6 +38,8 @@ from modules.storage import (
     DEFAULT_DESKTOP_SAVE_DIR,
     IS_DESKTOP,
     SUBPROCESS_FLAGS,
+    check_github_latest_release,
+    download_and_apply_windows_update,
     launch_side_by_side_soundeo,
     load_api_keys,
     load_chrome_bookmarks,
@@ -83,7 +85,7 @@ try:
 except Exception:
     ensure_embedded_mobile_server = None
 
-APP_VERSION = "2.9.3"
+APP_VERSION = "2.9.4"
 
 # 콘솔 경고문 숨김 처리
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -1355,6 +1357,7 @@ if 'desktop_direct_save' not in st.session_state: st.session_state.desktop_direc
 if 'desktop_auto_analyze' not in st.session_state: st.session_state.desktop_auto_analyze = _desktop_cfg.get("auto_analyze", True)
 if 'embed_artwork' not in st.session_state: st.session_state.embed_artwork = _desktop_cfg.get("embed_artwork", True)
 if 'save_artwork_file' not in st.session_state: st.session_state.save_artwork_file = _desktop_cfg.get("save_artwork_file", True)
+if 'desktop_auto_update' not in st.session_state: st.session_state.desktop_auto_update = _desktop_cfg.get("auto_update", True)
 if 'desktop_save_dir' not in st.session_state: st.session_state.desktop_save_dir = _desktop_cfg.get("save_dir", DEFAULT_DESKTOP_SAVE_DIR)
 if 'bookmarks' not in st.session_state: st.session_state.bookmarks = load_bookmarks()
 if 'ai_history' not in st.session_state: st.session_state.ai_history = load_ai_history()
@@ -1679,6 +1682,51 @@ with u6:
             with b_pop2:
                 if st.button("↗ 폴더 열기", key="btn_open_save_dir_pop", use_container_width=True):
                     open_local_folder(st.session_state.desktop_save_dir)
+
+            st.divider()
+            st.markdown("**🚀 앱 자동 업데이트 (GitHub Releases)**")
+            st.caption(f"현재 앱 버전: `v{APP_VERSION}`")
+            new_auto_upd = st.toggle(
+                "앱 실행 시 최신 버전 자동 확인 및 업데이트",
+                value=st.session_state.get("desktop_auto_update", True),
+                key="toggle_desktop_auto_update",
+                help="켜두면 앱을 실행할 때마다 GitHub Releases의 최신 버전을 자동 확인해 원클릭으로 업데이트합니다.",
+            )
+            if new_auto_upd != st.session_state.get("desktop_auto_update", True):
+                st.session_state.desktop_auto_update = new_auto_upd
+                save_desktop_settings()
+
+            if st.button("🔄 지금 최신 버전 확인", key="btn_check_app_update", use_container_width=True):
+                with st.spinner("GitHub Releases 최신 버전 확인 중..."):
+                    st.session_state.app_update_info = check_github_latest_release(APP_VERSION)
+
+            upd_info = st.session_state.get("app_update_info")
+            if upd_info:
+                if upd_info.get("error"):
+                    st.warning(f"업데이트 확인 실패: {upd_info['error']}")
+                elif upd_info.get("has_update"):
+                    st.info(f"🎉 새 버전 **{upd_info['tag_name']}** 출시됨! (현재 v{APP_VERSION})")
+                    if upd_info.get("notes"):
+                        st.caption(upd_info["notes"][:320])
+                    if upd_info.get("download_url"):
+                        if st.button(f"⬇️ {upd_info['tag_name']} 자동 업데이트 설치", type="primary", key="btn_apply_app_update", use_container_width=True):
+                            upd_prog = st.progress(0.0, text="⬇️ 최신 설치 파일 다운로드 준비 중...")
+                            ok_upd, msg_upd = download_and_apply_windows_update(
+                                upd_info["download_url"],
+                                upd_info["asset_name"],
+                                _APP_DIR,
+                                progress_cb=lambda frac, txt: upd_prog.progress(frac, text=txt),
+                            )
+                            if ok_upd:
+                                upd_prog.progress(1.0, text="✅ 설치 실행 중... 잠시 후 새 버전으로 자동 재실행됩니다!")
+                                st.success("업데이트 설치가 시작되었습니다. 잠시 후 앱이 자동으로 재실행됩니다.")
+                            else:
+                                upd_prog.empty()
+                                st.error(f"업데이트 실패: {msg_upd}")
+                    if upd_info.get("release_url"):
+                        st.link_button("↗ GitHub 릴리즈 페이지 열기", upd_info["release_url"], use_container_width=True)
+                else:
+                    st.success(f"✅ 최신 버전(`v{APP_VERSION}`)을 사용 중입니다!")
 
             st.divider()
             st.markdown("**🔄 YouTube/SoundCloud 엔진 (yt-dlp)**")
