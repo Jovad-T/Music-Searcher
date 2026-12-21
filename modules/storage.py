@@ -1048,19 +1048,34 @@ def download_and_apply_windows_update(download_url, asset_name, app_dir, progres
         target_inst = default_inst if os.path.isdir(os.path.join(app_dir, ".git")) else app_dir
 
         ps_path = os.path.join(tempfile.gettempdir(), f"ms_apply_update_{uuid.uuid4().hex[:8]}.ps1")
+        log_path = os.path.join(updates_dir, "last_update.log")
         esc_setup = dest_exe.replace("'", "''")
         esc_inst = target_inst.replace("'", "''")
+        esc_log = log_path.replace("'", "''")
         ps_body = (
-            "Start-Sleep -Seconds 2\r\n"
+            f"$log = '{esc_log}'\r\n"
             f"$setup = '{esc_setup}'\r\n"
             f"$inst = '{esc_inst}'\r\n"
+            "function Write-Log($m) { Add-Content -Path $log -Value \"$(Get-Date -Format 'HH:mm:ss') $m\" -ErrorAction SilentlyContinue }\r\n"
+            "Set-Content -Path $log -Value \"$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') Start Windows auto-update\" -ErrorAction SilentlyContinue\r\n"
+            "Start-Sleep -Seconds 2\r\n"
             "try {\r\n"
-            "    Start-Process -FilePath $setup -ArgumentList \"/S /D=$inst\" -Wait\r\n"
+            "    Write-Log 'Stopping existing MusicSearcher.exe...'\r\n"
+            "    Get-Process -Name 'MusicSearcher' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\r\n"
+            "    Start-Sleep -Seconds 2\r\n"
+            "    Write-Log \"Running installer: $setup /S /D=$inst\"\r\n"
+            "    $p = Start-Process -FilePath $setup -ArgumentList \"/S /D=$inst\" -PassThru -Wait\r\n"
+            "    Write-Log \"Installer exited with code $($p.ExitCode)\"\r\n"
             "    Start-Sleep -Seconds 1\r\n"
             "    $exe = Join-Path $inst 'MusicSearcher.exe'\r\n"
             "    if (Test-Path $exe) {\r\n"
+            "        Write-Log \"Relaunching $exe\"\r\n"
             "        Start-Process -FilePath $exe -ArgumentList '--skip-update' -WorkingDirectory $inst\r\n"
+            "    } else {\r\n"
+            "        Write-Log \"ERROR: $exe not found\"\r\n"
             "    }\r\n"
+            "} catch {\r\n"
+            "    Write-Log \"EXCEPTION: $_\"\r\n"
             "} finally {\r\n"
             "    Remove-Item -Force -ErrorAction SilentlyContinue $setup\r\n"
             "    Remove-Item -Force -ErrorAction SilentlyContinue $PSCommandPath\r\n"
@@ -1069,10 +1084,41 @@ def download_and_apply_windows_update(download_url, asset_name, app_dir, progres
         with open(ps_path, "w", encoding="utf-8-sig") as pf:
             pf.write(ps_body)
 
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps_path],
-            creationflags=SUBPROCESS_FLAGS | getattr(subprocess, "DETACHED_PROCESS", 0),
-        )
+        # Spawn updater COMPLETELY detached from MusicSearcher.exe's Job Object & process tree
+        # so NSIS's `taskkill /F /IM MusicSearcher.exe /T` NEVER kills the updater itself!
+        ps_cmd = f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps_path}"'
+        launched = False
+        try:
+            esc_cmd = ps_cmd.replace("'", "''")
+            cim_proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{esc_cmd}'}}; if ($r.ReturnValue -ne 0) {{ exit 1 }}",
+                ],
+                capture_output=True,
+                creationflags=SUBPROCESS_FLAGS,
+                timeout=10,
+            )
+            launched = (cim_proc.returncode == 0)
+        except Exception:
+            launched = False
+
+        if not launched:
+            detach_flags = (
+                SUBPROCESS_FLAGS
+                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+            )
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps_path],
+                creationflags=detach_flags,
+                close_fds=True,
+            )
         return True, target_inst
     except Exception as ex:
         try:

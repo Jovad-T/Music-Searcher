@@ -65,6 +65,7 @@ namespace MusicSearcherLauncher
         public static extern bool CloseHandle(IntPtr hObject);
 
         public const int JobObjectExtendedLimitInformation = 9;
+        public const uint JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800;
         public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
 
         [StructLayout(LayoutKind.Sequential)]
@@ -114,7 +115,7 @@ namespace MusicSearcherLauncher
             if (_handle == IntPtr.Zero) return;
 
             var info = new NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-            info.BasicLimitInformation.LimitFlags = NativeMethods.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            info.BasicLimitInformation.LimitFlags = NativeMethods.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | NativeMethods.JOB_OBJECT_LIMIT_BREAKAWAY_OK;
             int length = Marshal.SizeOf(typeof(NativeMethods.JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
             IntPtr ptr = Marshal.AllocHGlobal(length);
             try
