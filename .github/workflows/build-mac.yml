@@ -43,6 +43,8 @@ jobs:
 
       - name: Build self-contained Music Searcher.app and DMG (${{ matrix.arch }})
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           chmod +x desktop/mac_launcher.sh desktop/build_mac_app.sh
           bash desktop/build_mac_app.sh

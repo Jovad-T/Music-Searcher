@@ -49,20 +49,29 @@ PY_TAR="$CACHE_DIR/python311-${ARCH_TAG}.tar.gz"
 if [ ! -f "$PY_TAR" ]; then
   echo "==> Resolving latest python-build-standalone Python 3.11 (${PBS_TRIPLE})..."
   PY_URL="$(python3 - "$PBS_TRIPLE" <<'PYEOF'
-import json, sys, urllib.request
+import json, os, sys, urllib.request
 triple = sys.argv[1]
-req = urllib.request.Request(
-    "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
-    headers={"User-Agent": "MusicSearcher-Builder", "Accept": "application/vnd.github+json"},
-)
-with urllib.request.urlopen(req, timeout=20) as resp:
-    data = json.loads(resp.read().decode("utf-8"))
-for a in data.get("assets", []):
-    name = a.get("name", "")
-    if name.startswith("cpython-3.11.") and triple in name and name.endswith("install_only.tar.gz"):
-        print(a["browser_download_url"])
-        sys.exit(0)
-raise SystemExit(f"No Python 3.11 standalone asset found for {triple}")
+headers = {"User-Agent": "MusicSearcher-Builder", "Accept": "application/vnd.github+json"}
+tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+if tok:
+    headers["Authorization"] = f"Bearer {tok}"
+try:
+    req = urllib.request.Request(
+        "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest",
+        headers=headers,
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    for a in data.get("assets", []):
+        name = a.get("name", "")
+        if name.startswith("cpython-3.11.") and triple in name and name.endswith("install_only.tar.gz"):
+            print(a["browser_download_url"])
+            sys.exit(0)
+except Exception as ex:
+    sys.stderr.write(f"API lookup fallback ({ex})\n")
+
+# Verified rate-limit-free direct download fallback
+print(f"https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.11.18%2B20261215-{triple}-install_only.tar.gz")
 PYEOF
 )"
   echo "==> Downloading Python 3.11 from $PY_URL ..."
