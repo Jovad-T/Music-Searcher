@@ -15,11 +15,20 @@ os.makedirs(CLOUD_TEMP_DIR, exist_ok=True)
 
 IS_DESKTOP = os.environ.get("MUSIC_SEARCHER_DESKTOP") == "1"
 SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-DESKTOP_DATA_DIR = os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
-    "MusicSearcher",
-    "data",
-)
+if sys.platform == "darwin":
+    DESKTOP_DATA_DIR = os.path.join(
+        os.path.expanduser("~"),
+        "Library",
+        "Application Support",
+        "MusicSearcher",
+        "data",
+    )
+else:
+    DESKTOP_DATA_DIR = os.path.join(
+        os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+        "MusicSearcher",
+        "data",
+    )
 DEFAULT_DESKTOP_SAVE_DIR = os.path.join(os.path.expanduser("~"), "Downloads", "MusicSearcher")
 DEFAULT_CLIPS_SAVE_DIR = os.path.join(DEFAULT_DESKTOP_SAVE_DIR, "Clips")
 
@@ -232,10 +241,36 @@ def list_subfolders_info(folder_path, audio_exts=None):
 
 
 def pick_local_folder_dialog(initial_dir="", title="폴더 선택"):
-    """Open the modern Windows Explorer folder picker dialog (IFileOpenDialog)."""
+    """Open native folder picker dialog (Windows IFileOpenDialog / macOS Finder AppleScript)."""
+    init_dir = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else os.path.expanduser("~")
+    if sys.platform == "darwin":
+        try:
+            safe_title = str(title or "폴더 선택").replace("\\", "\\\\").replace('"', '\\"')
+            safe_init = init_dir.replace("\\", "\\\\").replace('"', '\\"')
+            script = (
+                f'try\n'
+                f'  set defaultLoc to POSIX file "{safe_init}"\n'
+                f'  set chosenFolder to choose folder with prompt "{safe_title}" default location defaultLoc\n'
+                f'  return POSIX path of chosenFolder\n'
+                f'on error\n'
+                f'  return ""\n'
+                f'end try'
+            )
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=120,
+            )
+            chosen = (proc.stdout or "").strip().rstrip("/")
+            if chosen and os.path.isdir(chosen):
+                return chosen
+        except Exception:
+            pass
+        return None
     if sys.platform != "win32":
         return None
-    init_dir = initial_dir if (initial_dir and os.path.isdir(initial_dir)) else os.path.expanduser("~")
     ps_script = r'''
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -TypeDefinition @"
@@ -379,34 +414,23 @@ $owner.Dispose()
 
 
 def read_clipboard_track_query():
-    """Read Windows clipboard text and clean multi-line Soundeo/Beatport track copy into 'Artist - Title'."""
-    if sys.platform != "win32":
+    """Read OS clipboard text (Windows / macOS) and clean multi-line Soundeo/Beatport track copy into 'Artist - Title'."""
+    raw = read_clipboard_raw()
+    if not raw:
         return ""
     try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-Clipboard -Raw"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            creationflags=SUBPROCESS_FLAGS,
-            timeout=5,
-        )
-        raw = (proc.stdout or "").strip()
-        if not raw:
-            return ""
         # Keep direct URLs untouched
         if raw.startswith(("http://", "https://")):
             return raw.splitlines()[0].strip()
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         # Filter out pure metadata lines like "126 BPM", "8A", "05:32", "MP3", "WAV", "$1.99"
         cleaned = []
-        import re as _re
         for ln in lines:
-            if _re.fullmatch(r"[\d.,:\s]+(bpm|min|mb|kb|kbps)?", ln, flags=_re.I):
+            if re.fullmatch(r"[\d.,:\s]+(bpm|min|mb|kb|kbps)?", ln, flags=re.I):
                 continue
-            if _re.fullmatch(r"(1[0-2]|[1-9])[AB]", ln, flags=_re.I):
+            if re.fullmatch(r"(1[0-2]|[1-9])[AB]", ln, flags=re.I):
                 continue
-            if _re.fullmatch(r"[\$€£₩]?\s*\d+([.,]\d+)?", ln):
+            if re.fullmatch(r"[\$€£₩]?\s*\d+([.,]\d+)?", ln):
                 continue
             cleaned.append(ln)
             if len(cleaned) >= 2:
@@ -421,7 +445,20 @@ def read_clipboard_track_query():
 
 
 def read_clipboard_raw():
-    """Return raw trimmed text from Windows clipboard."""
+    """Return raw trimmed text from OS clipboard (Windows PowerShell / macOS pbpaste)."""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["pbpaste"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            return (proc.stdout or "").strip()
+        except Exception:
+            return ""
     if sys.platform != "win32":
         return ""
     try:
@@ -453,14 +490,24 @@ def normalize_browser_url(raw_text):
 
 
 def load_chrome_bookmarks(max_items=300):
-    """Read local Google Chrome / Edge bookmarks (read-only) for 1-click split-screen digging."""
-    local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    candidate_files = [
-        ("Chrome", os.path.join(local_app, "Google", "Chrome", "User Data", "Default", "Bookmarks")),
-        ("Chrome", os.path.join(local_app, "Google", "Chrome", "User Data", "Profile 1", "Bookmarks")),
-        ("Chrome", os.path.join(local_app, "Google", "Chrome", "User Data", "Profile 2", "Bookmarks")),
-        ("Edge", os.path.join(local_app, "Microsoft", "Edge", "User Data", "Default", "Bookmarks")),
-    ]
+    """Read local Google Chrome / Edge / Brave bookmarks (read-only) for 1-click split-screen digging."""
+    if sys.platform == "darwin":
+        app_sup = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+        candidate_files = [
+            ("Chrome", os.path.join(app_sup, "Google", "Chrome", "Default", "Bookmarks")),
+            ("Chrome", os.path.join(app_sup, "Google", "Chrome", "Profile 1", "Bookmarks")),
+            ("Chrome", os.path.join(app_sup, "Google", "Chrome", "Profile 2", "Bookmarks")),
+            ("Edge", os.path.join(app_sup, "Microsoft Edge", "Default", "Bookmarks")),
+            ("Brave", os.path.join(app_sup, "BraveSoftware", "Brave-Browser", "Default", "Bookmarks")),
+        ]
+    else:
+        local_app = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        candidate_files = [
+            ("Chrome", os.path.join(local_app, "Google", "Chrome", "User Data", "Default", "Bookmarks")),
+            ("Chrome", os.path.join(local_app, "Google", "Chrome", "User Data", "Profile 1", "Bookmarks")),
+            ("Chrome", os.path.join(local_app, "Google", "Chrome", "User Data", "Profile 2", "Bookmarks")),
+            ("Edge", os.path.join(local_app, "Microsoft", "Edge", "User Data", "Default", "Bookmarks")),
+        ]
     bookmarks = []
     seen_urls = set()
 
@@ -508,10 +555,60 @@ def load_chrome_bookmarks(max_items=300):
 
 
 def launch_side_by_side_soundeo(url="https://soundeo.com/"):
-    """Open Chrome/Edge normal window (with address bar & bookmarks bar) on left 50% and Music Searcher on right 50%."""
+    """Open browser window on left 50% and Music Searcher on right 50% (Windows & macOS)."""
+    target_url = normalize_browser_url(url) or "https://soundeo.com/"
+    if sys.platform == "darwin":
+        safe_url = target_url.replace("\\", "\\\\").replace('"', '\\"')
+        mac_script = f'''
+tell application "Finder"
+    set screenBounds to bounds of window of desktop
+end tell
+set screenW to item 3 of screenBounds
+set screenH to item 4 of screenBounds
+set halfW to round (screenW / 2)
+
+set openedBrowser to ""
+if exists POSIX file "/Applications/Google Chrome.app" then
+    set openedBrowser to "Google Chrome"
+else if exists POSIX file "/Applications/Microsoft Edge.app" then
+    set openedBrowser to "Microsoft Edge"
+else
+    set openedBrowser to "Safari"
+end if
+
+if openedBrowser is "Safari" then
+    tell application "Safari"
+        activate
+        make new document with properties {{URL:"{safe_url}"}}
+        set bounds of front window to {{0, 25, halfW, screenH}}
+    end tell
+else
+    tell application openedBrowser
+        activate
+        make new window
+        set URL of active tab of front window to "{safe_url}"
+        set bounds of front window to {{0, 25, halfW, screenH}}
+        repeat with w in windows
+            try
+                if (name of w contains "Music Searcher") then
+                    set bounds of w to {{halfW, 25, screenW, screenH}}
+                end if
+            end try
+        end repeat
+    end tell
+end if
+'''
+        try:
+            subprocess.Popen(["osascript", "-e", mac_script])
+            return True
+        except Exception:
+            try:
+                subprocess.Popen(["open", target_url])
+                return True
+            except Exception:
+                return False
     if sys.platform != "win32":
         return False
-    target_url = normalize_browser_url(url) or "https://soundeo.com/"
     ps_script = r'''
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @"
@@ -665,19 +762,147 @@ def check_github_latest_release(current_version):
         res["release_url"] = data.get("html_url") or res["release_url"]
         res["notes"] = str(data.get("body") or "").strip()
 
-        for asset in (data.get("assets") or []):
-            name = str(asset.get("name") or "")
-            url = str(asset.get("browser_download_url") or "")
-            if name.lower().startswith("musicsearcher-setup-") and name.lower().endswith(".exe") and url:
-                res["asset_name"] = name
-                res["download_url"] = url
-                break
+        assets = data.get("assets") or []
+        if sys.platform == "darwin":
+            import platform as _plat
+            arch_hint = "arm64" if _plat.machine().lower() in ("arm64", "aarch64") else "x64"
+            dmg_cands = [
+                (str(a.get("name") or ""), str(a.get("browser_download_url") or ""))
+                for a in assets
+                if str(a.get("name") or "").lower().endswith(".dmg") and a.get("browser_download_url")
+            ]
+            # Prefer matching architecture first, then universal/generic .dmg
+            dmg_cands.sort(
+                key=lambda item: (
+                    0 if arch_hint in item[0].lower() else (1 if ("universal" in item[0].lower() or ("arm64" not in item[0].lower() and "x64" not in item[0].lower())) else 2)
+                )
+            )
+            if dmg_cands:
+                res["asset_name"], res["download_url"] = dmg_cands[0]
+        else:
+            for asset in assets:
+                name = str(asset.get("name") or "")
+                url = str(asset.get("browser_download_url") or "")
+                if name.lower().startswith("musicsearcher-setup-") and name.lower().endswith(".exe") and url:
+                    res["asset_name"] = name
+                    res["download_url"] = url
+                    break
 
         if latest_ver and _parse_semver_tuple(latest_ver) > _parse_semver_tuple(res["current_version"]):
             res["has_update"] = True
     except Exception as ex:
         res["error"] = str(ex)
     return res
+
+
+def download_and_apply_macos_update(download_url, asset_name, app_dir, progress_cb=None):
+    """Download macOS .dmg installer, replace Music Searcher.app bundle, and relaunch."""
+    import tempfile
+    import uuid
+    import requests as _req
+
+    if sys.platform != "darwin" or not download_url:
+        return False, "macOS 데스크톱 환경에서만 실행할 수 있습니다."
+
+    updates_dir = os.path.join(
+        os.path.expanduser("~"),
+        "Library",
+        "Application Support",
+        "MusicSearcher",
+        "updates",
+    )
+    os.makedirs(updates_dir, exist_ok=True)
+    safe_name = re.sub(r'[\\*?:"<>|/]', "", str(asset_name or "MusicSearcher-Mac.dmg")).strip() or "MusicSearcher-Mac.dmg"
+    dest_dmg = os.path.join(updates_dir, safe_name)
+    part_dmg = dest_dmg + ".part"
+
+    try:
+        with _req.get(download_url, stream=True, timeout=(15, 60), headers={"User-Agent": "MusicSearcher-Mac"}) as r:
+            if r.status_code != 200:
+                return False, f"다운로드 실패 (HTTP {r.status_code})"
+            total = int(r.headers.get("Content-Length") or 0)
+            received = 0
+            with open(part_dmg, "wb") as f:
+                for chunk in r.iter_content(chunk_size=131072):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    received += len(chunk)
+                    if progress_cb and total > 0:
+                        frac = min(1.0, received / total)
+                        progress_cb(
+                            frac,
+                            f"⬇️ 다운로드 중... {received / (1024 * 1024):.1f} MB / {total / (1024 * 1024):.1f} MB ({int(frac * 100)}%)",
+                        )
+        if not os.path.exists(part_dmg) or os.path.getsize(part_dmg) < 10 * 1024 * 1024:
+            try:
+                os.remove(part_dmg)
+            except Exception:
+                pass
+            return False, "다운로드된 DMG 파일 크기가 비정상적입니다."
+
+        if os.path.exists(dest_dmg):
+            os.remove(dest_dmg)
+        os.replace(part_dmg, dest_dmg)
+
+        # Detect enclosing .app bundle if running from inside Music Searcher.app
+        target_app = "/Applications/Music Searcher.app"
+        cur = os.path.abspath(app_dir or "")
+        while cur and cur != os.path.dirname(cur):
+            if cur.endswith(".app") and os.path.isdir(cur):
+                target_app = cur
+                break
+            cur = os.path.dirname(cur)
+
+        sh_path = os.path.join(tempfile.gettempdir(), f"ms_mac_update_{uuid.uuid4().hex[:8]}.sh")
+        mnt_dir = os.path.join(tempfile.gettempdir(), f"ms_dmg_mnt_{uuid.uuid4().hex[:8]}")
+        esc_dmg = dest_dmg.replace("'", "'\\''")
+        esc_app = target_app.replace("'", "'\\''")
+        esc_mnt = mnt_dir.replace("'", "'\\''")
+        sh_body = (
+            "#!/bin/bash\n"
+            "sleep 2\n"
+            f"DMG='{esc_dmg}'\n"
+            f"TARGET_APP='{esc_app}'\n"
+            f"MNT='{esc_mnt}'\n"
+            "mkdir -p \"$MNT\"\n"
+            "if hdiutil attach -nobrowse -quiet -mountpoint \"$MNT\" \"$DMG\"; then\n"
+            "  SRC_APP=\"$(find \"$MNT\" -maxdepth 2 -name '*.app' -print -quit)\"\n"
+            "  if [ -n \"$SRC_APP\" ]; then\n"
+            "    pkill -f 'streamlit run.*app.py' >/dev/null 2>&1 || true\n"
+            "    sleep 1\n"
+            "    rm -rf \"$TARGET_APP\"\n"
+            "    ditto \"$SRC_APP\" \"$TARGET_APP\"\n"
+            "    xattr -dr com.apple.quarantine \"$TARGET_APP\" >/dev/null 2>&1 || true\n"
+            "  fi\n"
+            "  hdiutil detach \"$MNT\" -quiet >/dev/null 2>&1 || true\n"
+            "fi\n"
+            "rmdir \"$MNT\" >/dev/null 2>&1 || true\n"
+            "rm -f \"$DMG\" >/dev/null 2>&1 || true\n"
+            "if [ -d \"$TARGET_APP\" ]; then\n"
+            "  open -n \"$TARGET_APP\" --args --skip-update\n"
+            "fi\n"
+            "rm -f \"$0\" >/dev/null 2>&1 || true\n"
+        )
+        with open(sh_path, "w", encoding="utf-8", newline="\n") as sf:
+            sf.write(sh_body)
+        os.chmod(sh_path, 0o755)
+        subprocess.Popen(["/bin/bash", sh_path], start_new_session=True)
+        return True, target_app
+    except Exception as ex:
+        try:
+            if os.path.exists(part_dmg):
+                os.remove(part_dmg)
+        except Exception:
+            pass
+        return False, str(ex)
+
+
+def download_and_apply_desktop_update(download_url, asset_name, app_dir, progress_cb=None):
+    """Cross-platform dispatcher for Windows (.exe) and macOS (.dmg) auto-updates."""
+    if sys.platform == "darwin":
+        return download_and_apply_macos_update(download_url, asset_name, app_dir, progress_cb=progress_cb)
+    return download_and_apply_windows_update(download_url, asset_name, app_dir, progress_cb=progress_cb)
 
 
 def download_and_apply_windows_update(download_url, asset_name, app_dir, progress_cb=None):

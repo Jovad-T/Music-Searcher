@@ -1,35 +1,101 @@
 name: Build Mac App
 
-# 코드가 메인 브랜치에 푸시될 때마다 실행 (또는 원할 때 수동 실행 가능)
-on: 
+on:
   push:
-    branches: [ main, master ]
-  workflow_dispatch: 
+    branches: [ main, master, 'fix/**', 'feat/**' ]
+    paths:
+      - 'app.py'
+      - 'modules/**'
+      - 'desktop/**'
+      - 'mobile_app/**'
+      - 'models/**'
+      - 'requirements-desktop.txt'
+      - '.github/workflows/build-mac.yml'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish built macOS DMG to GitHub Releases'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
 
 jobs:
   build:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+            allow_fail: false
+          - os: macos-15-intel
+            arch: x64
+            allow_fail: true
+
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.allow_fail }}
 
     steps:
-    - name: 코드 가져오기 (Checkout)
-      uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Python 환경 설정
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.10' # 사용 중인 파이썬 버전에 맞게 수정하세요
+      - name: Build self-contained Music Searcher.app and DMG (${{ matrix.arch }})
+        shell: bash
+        run: |
+          chmod +x desktop/mac_launcher.sh desktop/build_mac_app.sh
+          bash desktop/build_mac_app.sh
 
-    - name: 필수 라이브러리 및 PyInstaller 설치
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        pip install pyinstaller
+      - name: Upload macOS DMG artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicSearcher-Mac-${{ matrix.arch }}
+          path: release/MusicSearcher-Mac-*.dmg
+          retention-days: 30
 
-    - name: PyInstaller로 앱 빌드
-      run: pyinstaller --windowed --onefile app.py
+      - name: Publish macOS DMG to GitHub Release (${{ matrix.arch }})
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DMG_PATH="$(ls -1 release/MusicSearcher-Mac-*.dmg | head -n 1)"
+          if [ -z "$DMG_PATH" ] || [ ! -f "$DMG_PATH" ]; then
+            echo "macOS DMG not found!" >&2
+            exit 1
+          fi
+          DMG_NAME="$(basename "$DMG_PATH")"
+          VER="$(echo "$DMG_NAME" | sed -E 's/^MusicSearcher-Mac-([0-9]+\.[0-9]+\.[0-9]+)-.*\.dmg$/\1/')"
+          TAG="v${VER}"
 
-    - name: 빌드 결과물(Artifact) 업로드
-      uses: actions/upload-artifact@v4
-      with:
-        name: MusicSearcher-Mac
-        path: dist/
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+## Music Searcher ${TAG} (Windows & macOS)
+
+### 주요 기능
+- **Windows (.exe) & macOS (.dmg) 정식 지원**: Apple Silicon(M1~M4) 및 Intel Mac 지원 (Python 3.11 + FFmpeg 내장)
+- **GitHub Releases 자동 업데이트**: 앱 실행 시 최신 릴리즈 자동 확인 · 원클릭 다운로드/설치 및 자동 재실행 (\`설정 / API\`에서 켜고 끄기 가능)
+- **SEARCH 탭 장르 통합 검색(DJ 풀)**: Beatport · Soundeo · Traxsource · DJcity · BPM Supreme 병렬 디깅, 장르 동의어 자동 매핑, 중복 인기곡 배지, 원클릭 풀버전 추출
+- 8개 전체 메뉴 포함: **SEARCH · TRACKS · AI STUDIO · LIBRARY · ACADEMY · CLIPS · CAREER · SAVED**
+- MP3 / FLAC / AIFF(16-bit 44.1kHz) 추출 및 앨범 아트워크 자동 삽입 + 단독 JPG 아트워크 저장/다운로드
+
+### 설치 방법
+- **Windows**: 아래 Assets에서 \`MusicSearcher-Setup-${VER}.exe\` 다운로드 후 실행
+- **macOS (M1~M4 Apple Silicon)**: \`MusicSearcher-Mac-${VER}-arm64.dmg\` 다운로드 → \`Applications\` 폴더로 드래그
+- **macOS (Intel Mac)**: \`MusicSearcher-Mac-${VER}-x64.dmg\` 다운로드 → \`Applications\` 폴더로 드래그
+EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Uploading $DMG_NAME to existing release $TAG..."
+            gh release upload "$TAG" "$DMG_PATH" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            echo "Creating release $TAG with $DMG_NAME..."
+            if ! gh release create "$TAG" "$DMG_PATH" --repo "$GITHUB_REPOSITORY" --target main --title "Music Searcher ${TAG}" --notes-file "$NOTES_FILE"; then
+              echo "Release $TAG was just created by another job; uploading $DMG_NAME..."
+              sleep 3
+              gh release upload "$TAG" "$DMG_PATH" --repo "$GITHUB_REPOSITORY" --clobber
+            fi
+          fi
+          rm -f "$NOTES_FILE"

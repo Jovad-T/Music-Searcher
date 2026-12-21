@@ -39,7 +39,7 @@ from modules.storage import (
     IS_DESKTOP,
     SUBPROCESS_FLAGS,
     check_github_latest_release,
-    download_and_apply_windows_update,
+    download_and_apply_desktop_update,
     launch_side_by_side_soundeo,
     load_api_keys,
     load_chrome_bookmarks,
@@ -85,7 +85,7 @@ try:
 except Exception:
     ensure_embedded_mobile_server = None
 
-APP_VERSION = "2.9.4"
+APP_VERSION = "2.9.5"
 
 # 콘솔 경고문 숨김 처리
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -1711,7 +1711,7 @@ with u6:
                     if upd_info.get("download_url"):
                         if st.button(f"⬇️ {upd_info['tag_name']} 자동 업데이트 설치", type="primary", key="btn_apply_app_update", use_container_width=True):
                             upd_prog = st.progress(0.0, text="⬇️ 최신 설치 파일 다운로드 준비 중...")
-                            ok_upd, msg_upd = download_and_apply_windows_update(
+                            ok_upd, msg_upd = download_and_apply_desktop_update(
                                 upd_info["download_url"],
                                 upd_info["asset_name"],
                                 _APP_DIR,

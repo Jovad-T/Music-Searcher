@@ -111,18 +111,21 @@ jobs:
           $tag = "v$ver"
 
           $notesLines = @(
-            "## Music Searcher $tag (Windows Installer)",
+            "## Music Searcher $tag (Windows & macOS)",
             "",
             "### 주요 기능",
-            "- 8개 전체 메뉴 포함: **SEARCH · TRACKS · AI STUDIO · LIBRARY · ACADEMY · CLIPS · CAREER · SAVED**",
-            "- **GitHub Releases 자동 업데이트**: 앱 실행 시 최신 릴리즈 자동 확인 · 원클릭 다운로드/설치 및 자동 재실행 (`설정 / API`에서 켜고 끄기 및 수동 확인 가능)",
+            "- **Windows (.exe) & macOS (.dmg) 정식 지원**: Apple Silicon(M1~M4) 및 Intel Mac 지원 (Python 3.11 + FFmpeg 내장)",
+            '- **GitHub Releases 자동 업데이트**: 앱 실행 시 최신 릴리즈 자동 확인 · 원클릭 다운로드/설치 및 자동 재실행 (`설정 / API`에서 켜고 끄기 및 수동 확인 가능)',
             "- **SEARCH 탭 장르 통합 검색(DJ 풀)**: Beatport · Soundeo · Traxsource · DJcity · BPM Supreme 병렬 디깅, 장르 동의어 자동 매핑, 중복 인기곡 배지, 원클릭 풀버전 추출",
+            "- 8개 전체 메뉴 포함: **SEARCH · TRACKS · AI STUDIO · LIBRARY · ACADEMY · CLIPS · CAREER · SAVED**",
             "- MP3 / FLAC / AIFF(16-bit 44.1kHz) 추출 및 앨범 아트워크 자동 삽입 + 단독 JPG 아트워크 저장/다운로드",
             "- 하모닉 믹스셋 빌더, 실시간 DJ 차트(Beatport·DJcity·Soundeo), KeyNet ONNX 딥러닝 키 분석 엔진 기본 포함",
             '- Windows 런처 IPv4 + IPv6(`::1`) 포트 충돌 방지 수정',
             "",
             "### 설치 방법",
-            ('아래 **Assets**에서 `' + $setup.Name + '`을 다운로드해 실행하세요.')
+            ('- **Windows**: 아래 Assets에서 `' + $setup.Name + '` 다운로드 후 실행'),
+            ('- **macOS (M1~M4 Apple Silicon)**: `MusicSearcher-Mac-' + $ver + '-arm64.dmg` 다운로드 → Applications 폴더로 드래그'),
+            ('- **macOS (Intel Mac)**: `MusicSearcher-Mac-' + $ver + '-x64.dmg` 다운로드 → Applications 폴더로 드래그')
           )
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n"), [System.Text.UTF8Encoding]::new($false))
@@ -138,6 +141,15 @@ jobs:
             gh release upload $tag $setup.FullName --repo $env:GITHUB_REPOSITORY --clobber
           } else {
             Write-Output "Creating release $tag with $($setup.Name)..."
+            $prevEap2 = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
             gh release create $tag $setup.FullName --repo $env:GITHUB_REPOSITORY --target main --title "Music Searcher $tag" --notes-file $notesFile
+            $createCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap2
+            if ($createCode -ne 0) {
+              Write-Output "Release $tag may have just been created by macOS job; retrying upload..."
+              Start-Sleep -Seconds 3
+              gh release upload $tag $setup.FullName --repo $env:GITHUB_REPOSITORY --clobber
+            }
           }
           if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release $tag" }
