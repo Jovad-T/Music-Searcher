@@ -110,7 +110,7 @@ try:
 except Exception:
     ensure_embedded_mobile_server = None
 
-APP_VERSION = "2.9.7"
+APP_VERSION = "2.9.8"
 
 # 콘솔 경고문 숨김 처리
 warnings.filterwarnings("ignore", category=FutureWarning)
