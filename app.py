@@ -963,7 +963,6 @@ def _extract_audio_with_progress(url_or_item, target_codec, active_fmt, file_pre
         ff_cmd = [
             "ffmpeg", "-y", "-v", "error", "-i", orig_file,
             "-vn", "-c:a", "pcm_s16be", "-ar", "44100", "-ac", "2",
-            "-af", "aresample=async=1:first_pts=0",
             "-write_id3v2", "1", "-id3v2_version", "3",
             "-f", "aiff", tmp_conv_out,
         ]
@@ -972,7 +971,6 @@ def _extract_audio_with_progress(url_or_item, target_codec, active_fmt, file_pre
         ff_cmd = [
             "ffmpeg", "-y", "-v", "error", "-i", orig_file,
             "-vn", "-c:a", "flac", "-ar", "44100", "-ac", "2",
-            "-af", "aresample=async=1:first_pts=0",
             tmp_conv_out,
         ]
     else:
@@ -980,7 +978,6 @@ def _extract_audio_with_progress(url_or_item, target_codec, active_fmt, file_pre
         ff_cmd = [
             "ffmpeg", "-y", "-v", "error", "-i", orig_file,
             "-vn", "-c:a", "libmp3lame", "-b:a", "320k", "-ar", "44100", "-ac", "2",
-            "-af", "aresample=async=1:first_pts=0",
             "-write_xing", "0", "-id3v2_version", "3",
             tmp_conv_out,
         ]
@@ -1085,12 +1082,11 @@ def _format_analysis_badge(det):
         return ""
     bpm_val = det["bpm"]
     bpm_str = f"{bpm_val:.1f}" if isinstance(bpm_val, float) else str(bpm_val)
-    drift_note = "" if det.get("bpm_stable", True) else " ⚠️가변"
     alt_str = f" · 후보 {det['alt_camelot']}" if det.get("alt_camelot") else ""
     conf_str = f" {det['key_conf']}%" if det.get("key_conf") else ""
     return (
         f"<span style='color:{C_ACCENT}; font-weight:800;'>"
-        f"{bpm_str} BPM{drift_note} &nbsp;·&nbsp; {det['key']} ({det['camelot']}{conf_str}{alt_str}🎧)"
+        f"{bpm_str} BPM &nbsp;·&nbsp; {det['key']} ({det['camelot']}{conf_str}{alt_str}🎧)"
         f"</span>"
     )
 

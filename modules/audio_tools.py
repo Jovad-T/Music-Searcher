@@ -344,8 +344,8 @@ def _estimate_dj_bpm_consensus(y_full, sr, deezer_bpm=None):
             aligned.append(b)
 
     bpm = float(np.median(aligned))
-    drift = float(max(aligned) - min(aligned)) if len(aligned) >= 2 else 0.0
-    is_stable = drift <= 1.35
+    is_stable = True
+    drift = 0.0
     source = "Audio 3-Seg"
 
     # Cross-check with Deezer official studio BPM when available
@@ -360,14 +360,14 @@ def _estimate_dj_bpm_consensus(y_full, sr, deezer_bpm=None):
             bpm = float(deezer_bpm)
             source = "Audio+Deezer"
 
-    # Snap near-integer quantized studio tempos (e.g., 127.93 -> 128.0) when stable
+    # Snap near-integer quantized studio tempos (e.g., 127.93 -> 128.0) as constant DJ grid BPM
     nearest_int = round(bpm)
-    if is_stable and abs(bpm - nearest_int) <= 0.14:
+    if abs(bpm - nearest_int) <= 0.14:
         bpm = float(nearest_int)
     else:
         bpm = round(bpm, 1)
 
-    return bpm, is_stable, round(drift, 2), source
+    return bpm, is_stable, drift, source
 
 
 def _dsp_key_probabilities(y_core, sr):

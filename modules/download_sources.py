@@ -245,6 +245,37 @@ def _normalize_yt_url(entry):
     return u
 
 
+_SC_CLIENT_ID_CACHE = {"id": "", "ts": 0.0}
+
+
+def _get_soundcloud_client_id(timeout=(2.5, 3.0)):
+    """Fetch and cache SoundCloud public client_id rapidly (avoids yt-dlp's multi-minute JS bundle scan)."""
+    now = time.time()
+    if _SC_CLIENT_ID_CACHE["id"] and (now - _SC_CLIENT_ID_CACHE["ts"]) < 21600:
+        return _SC_CLIENT_ID_CACHE["id"]
+    try:
+        r = requests.get("https://soundcloud.com/", headers=_HTTP_HEADERS, timeout=timeout)
+        if r.status_code != 200:
+            return ""
+        scripts = re.findall(r'src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"', r.text)
+        # client_id is almost always in the last few JS bundles; check reversed with short timeout
+        for js_url in reversed(scripts[-6:]):
+            try:
+                jr = requests.get(js_url, headers=_HTTP_HEADERS, timeout=timeout)
+                if jr.status_code != 200:
+                    continue
+                m = re.search(r'client_id\s*[:=]\s*["\']([a-zA-Z0-9]{20,40})["\']', jr.text)
+                if m:
+                    _SC_CLIENT_ID_CACHE["id"] = m.group(1)
+                    _SC_CLIENT_ID_CACHE["ts"] = now
+                    return m.group(1)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ""
+
+
 def search_youtube(query, limit=10, include_official=True, runtime_cfg=None):
     opts = {
         "extract_flat": "in_playlist",
@@ -252,8 +283,9 @@ def search_youtube(query, limit=10, include_official=True, runtime_cfg=None):
         "geo_bypass": True,
         "nocheckcertificate": True,
         "source_address": "0.0.0.0",
-        "retries": 3,
-        "socket_timeout": 16,
+        "retries": 0,
+        "extractor_retries": 0,
+        "socket_timeout": 5,
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -298,10 +330,12 @@ def search_youtube_music(query, limit=8, runtime_cfg=None):
         "geo_bypass": True,
         "nocheckcertificate": True,
         "source_address": "0.0.0.0",
-        "retries": 2,
-        "socket_timeout": 14,
+        "retries": 0,
+        "extractor_retries": 0,
+        "socket_timeout": 5,
         "playlistend": limit,
     }
+    t_start = time.time()
     entries = []
     ytm_url = f"https://music.youtube.com/search?q={urllib.parse.quote(query)}#songs"
     try:
@@ -311,8 +345,8 @@ def search_youtube_music(query, limit=8, runtime_cfg=None):
     except Exception:
         entries = []
 
-    if not entries:
-        # Fallback: targeted Topic / Official Audio search
+    if not entries and (time.time() - t_start) < 2.5:
+        # Fast fallback only if primary failed quickly
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 res = ydl.extract_info(f'ytsearch{limit}:{query} "Provided to YouTube"', download=False)
@@ -346,17 +380,64 @@ def search_youtube_music(query, limit=8, runtime_cfg=None):
 
 
 def search_soundcloud(query, limit=12, runtime_cfg=None):
+    cookie_opts = get_ytdlp_cookie_opts(runtime_cfg)
+    has_auth = bool(cookie_opts)
+
+    # Fast path: direct SoundCloud API v2 with cached client_id (~0.5–1.5s instead of yt-dlp's slow bundle scan)
+    cid = _get_soundcloud_client_id(timeout=(2.0, 2.5))
+    if cid:
+        try:
+            r = requests.get(
+                "https://api-v2.soundcloud.com/search/tracks",
+                params={"q": query, "client_id": cid, "limit": limit, "offset": 0},
+                headers=_HTTP_HEADERS,
+                timeout=(2.0, 3.0),
+            )
+            if r.status_code == 401:
+                _SC_CLIENT_ID_CACHE["id"] = ""
+            elif r.status_code == 200:
+                col = (r.json() or {}).get("collection") or []
+                out = []
+                for it in col:
+                    if not isinstance(it, dict):
+                        continue
+                    url = str(it.get("permalink_url") or "").strip()
+                    dur_ms = it.get("duration") or 0
+                    dur = int(round(dur_ms / 1000.0)) if dur_ms else 0
+                    if not url or dur <= 0 or dur >= 900:
+                        continue
+                    policy = str(it.get("policy") or "").upper()
+                    if not has_auth and (policy == "SNIP" or (29 <= dur <= 31)):
+                        continue
+                    art = str(it.get("artwork_url") or "").replace("-large.", "-t500x500.")
+                    uploader = str((it.get("user") or {}).get("username") or "SoundCloud")
+                    out.append({
+                        "id": str(it.get("id") or uuid.uuid4().hex[:8]),
+                        "title": str(it.get("title") or "Unknown"),
+                        "uploader": uploader,
+                        "duration": dur,
+                        "url": url,
+                        "webpage_url": url,
+                        "thumbnail": art,
+                        "platform": "SoundCloud",
+                        "quality_hint": "Go+ Auth" if has_auth else "",
+                        "source_type": "ytdlp",
+                    })
+                return out
+        except Exception:
+            pass
+
+    # Strict short-timeout yt-dlp fallback (never stalls for minutes)
     opts = {
         "extract_flat": "in_playlist",
         "quiet": True,
         "geo_bypass": True,
         "nocheckcertificate": True,
         "source_address": "0.0.0.0",
-        "retries": 3,
-        "socket_timeout": 16,
+        "retries": 0,
+        "extractor_retries": 0,
+        "socket_timeout": 4,
     }
-    cookie_opts = get_ytdlp_cookie_opts(runtime_cfg)
-    has_auth = bool(cookie_opts)
     entries = []
     for use_c in ([True, False] if has_auth else [False]):
         try:
@@ -381,7 +462,6 @@ def search_soundcloud(query, limit=12, runtime_cfg=None):
         url = e.get("url") or e.get("webpage_url") or ""
         if not url or dur is None or dur <= 0 or dur >= 900:
             continue
-        # Skip 30s Go+ previews unless authenticated
         if not has_auth and 29 <= dur <= 31:
             continue
         out.append({
@@ -406,7 +486,7 @@ def search_bandcamp(query, limit=8):
             "https://bandcamp.com/search",
             params={"q": query, "item_type": "t"},
             headers=_HTTP_HEADERS,
-            timeout=10,
+            timeout=(2.5, 3.0),
         )
         if r.status_code != 200:
             return []
@@ -467,7 +547,7 @@ def search_hearthis(query, limit=8):
             "https://api-v2.hearthis.at/search/",
             params={"t": query, "count": limit},
             headers=_HTTP_HEADERS,
-            timeout=10,
+            timeout=(2.5, 3.0),
         )
         if r.status_code != 200:
             return []
@@ -517,7 +597,7 @@ def search_mixcloud(query, limit=6):
             "https://api.mixcloud.com/search/",
             params={"q": query, "type": "cloudcast", "limit": limit},
             headers=_HTTP_HEADERS,
-            timeout=10,
+            timeout=(2.5, 3.0),
         )
         if r.status_code != 200:
             return []
@@ -558,7 +638,7 @@ def search_dailymotion(query, limit=6):
                 "limit": limit,
             },
             headers=_HTTP_HEADERS,
-            timeout=10,
+            timeout=(2.5, 3.0),
         )
         if r.status_code != 200:
             return []
@@ -593,8 +673,9 @@ def search_bilibili(query, limit=6):
         "extract_flat": True,
         "quiet": True,
         "nocheckcertificate": True,
-        "socket_timeout": 14,
-        "retries": 2,
+        "socket_timeout": 4,
+        "retries": 0,
+        "extractor_retries": 0,
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1154,24 +1235,28 @@ def download_via_streamrip(url, out_dir, progress_cb=None, timeout_sec=180):
 # UNIFIED MULTI-SOURCE SEARCH, DIRECT URL & RESILIENT DOWNLOAD
 # ============================================================================
 
-def search_all_sources(query, enabled_sources=None, runtime_cfg=None):
-    """Search all enabled Stage 1/2/3 sources in parallel and return deduplicated ranked tracks."""
+def search_all_sources(query, enabled_sources=None, runtime_cfg=None, deadline_sec=None):
+    """Search all enabled Stage 1/2/3 sources in parallel with a strict non-blocking global deadline."""
     cfg = runtime_cfg or {}
-    sources = list(enabled_sources or ["YouTube", "YouTube Music", "SoundCloud", "Bandcamp", "Hearthis"])
+    sources = list(enabled_sources or ["YouTube", "YouTube Music", "SoundCloud", "Hearthis"])
     include_official = bool(cfg.get("yt_include_official", True))
+    use_slskd = bool(cfg.get("slskd_enabled") and cfg.get("slskd_url"))
+    max_wait = float(deadline_sec) if deadline_sec is not None else (7.5 if use_slskd else 5.5)
 
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=8)
     tasks = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    buckets = {}
+    try:
         if cfg.get("deezer_enabled") and cfg.get("deezer_arl"):
             tasks["Deezer"] = ex.submit(DeezerClient.search, query, 8)
-        if cfg.get("slskd_enabled") and cfg.get("slskd_url"):
+        if use_slskd:
             client = SlskdClient(
                 cfg.get("slskd_url"),
                 api_key=cfg.get("slskd_api_key", ""),
                 username=cfg.get("slskd_username", ""),
                 password=cfg.get("slskd_password", ""),
             )
-            tasks["Soulseek"] = ex.submit(client.search, query, 7.0, 12)
+            tasks["Soulseek"] = ex.submit(client.search, query, 6.0, 12)
         if "YouTube Music" in sources:
             tasks["YouTube Music"] = ex.submit(search_youtube_music, query, 8, cfg)
         if "YouTube" in sources:
@@ -1189,12 +1274,20 @@ def search_all_sources(query, enabled_sources=None, runtime_cfg=None):
         if "Bilibili" in sources:
             tasks["Bilibili"] = ex.submit(search_bilibili, query, 6)
 
-        buckets = {}
+        done_futs, not_done_futs = concurrent.futures.wait(tasks.values(), timeout=max_wait)
+        for fut in not_done_futs:
+            fut.cancel()
         for name, fut in tasks.items():
-            try:
-                buckets[name] = fut.result(timeout=22) or []
-            except Exception:
+            if fut in done_futs:
+                try:
+                    buckets[name] = fut.result(timeout=0) or []
+                except Exception:
+                    buckets[name] = []
+            else:
                 buckets[name] = []
+    finally:
+        # CRITICAL: wait=False so slow/hung remote servers NEVER block search results!
+        ex.shutdown(wait=False, cancel_futures=True)
 
     # Priority order: Stage 3 Lossless first -> YT Music -> YouTube -> SoundCloud -> Stage 2 alternatives
     order = [

@@ -327,8 +327,7 @@ def render_library_view(p):
             with r3:
                 tb = t.get("bpm")
                 b_txt = f"{tb:.1f}" if isinstance(tb, float) else (str(tb) if tb else "-")
-                drift_mark = "" if t.get("bpm_stable", True) else " ~"
-                st.markdown(f"<div class='meta-pill'>{b_txt}{drift_mark}</div>", unsafe_allow_html=True)
+                st.markdown(f"<div class='meta-pill'>{b_txt}</div>", unsafe_allow_html=True)
             with r4:
                 conf = t.get("key_conf")
                 alt = t.get("alt_camelot")

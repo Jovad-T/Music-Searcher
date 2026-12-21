@@ -72,7 +72,6 @@ DEFAULT_SEARCH_SOURCES = [
     "YouTube",
     "YouTube Music",
     "SoundCloud",
-    "Bandcamp",
     "Hearthis",
 ]
 
